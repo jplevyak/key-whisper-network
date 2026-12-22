@@ -114,7 +114,7 @@ const MessageBubble = ({
       const result = await addContact(name, "", introductionKeyData, false); // false = user didn't generate key (it was imported)
       if (result) {
         if (message.contactId) {
-          await stripAttachedKey(message.id, message.contactId);
+          await stripAttachedKey(message.id, message.groupId || message.contactId);
         }
         setIntroductionKeyData(null); // Clear local state immediately
         toast({ title: "Contact Added", description: `${name} has been added to your contacts.` });
@@ -168,7 +168,8 @@ const MessageBubble = ({
 
       // Delete the key after successful decryption
       if (message.contactId) {
-        await stripFileKey(message.id, message.contactId);
+        // Group messages are stored under the group, not the sender.
+        await stripFileKey(message.id, message.groupId || message.contactId);
       }
 
     } catch (error: any) {

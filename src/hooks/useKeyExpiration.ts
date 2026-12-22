@@ -3,7 +3,7 @@ import { useMessages, Message } from '@/contexts/MessagesContext';
 import { useToast } from '@/components/ui/use-toast';
 
 export const useKeyExpiration = () => {
-    const { messages, stripAttachedKey, getDecryptedContent } = useMessages();
+    const { messages, stripAllKeys } = useMessages();
     const { toast } = useToast();
     const processingRef = useRef(false);
 
@@ -20,12 +20,16 @@ export const useKeyExpiration = () => {
             for (const contactId in messages) {
                 const contactMessages = messages[contactId];
                 for (const msg of contactMessages) {
-                    if (msg.hasAttachedKey) {
+                    // A pending message still needs its keys; they are stripped once it is sent.
+                    if ((msg.hasAttachedKey || msg.hasFileKey) && !msg.pending) {
                         const msgTime = new Date(msg.timestamp).getTime();
-                        if (now - msgTime > EXPIRATION_TIME_MS) {
+                        if (msg.sent) {
+                            // Normally stripped right after sending, unless the app was closed.
+                            await stripAllKeys(msg.id, contactId);
+                        } else if (now - msgTime > EXPIRATION_TIME_MS) {
                             console.log(`Expiring attached key for message ${msg.id}`);
                             // Strip the key
-                            await stripAttachedKey(msg.id, contactId);
+                            await stripAllKeys(msg.id, contactId);
                             expiredCount++;
                         }
                     }
@@ -48,7 +52,7 @@ export const useKeyExpiration = () => {
         const intervalId = setInterval(checkExpiration, 60 * 60 * 1000);
 
         return () => clearInterval(intervalId);
-    }, [messages, stripAttachedKey, toast]); // Dependency on messages means it checks on every message update. 
+    }, [messages, stripAllKeys, toast]); // Dependency on messages means it checks on every message update. 
     // This is fine for now as it ensures immediate expiration if a very old message is loaded.
     // Ideally we might Debounce this.
 };

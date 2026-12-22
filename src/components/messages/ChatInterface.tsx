@@ -68,7 +68,6 @@ const ChatInterface = () => {
     moveContextualMessagesToGroup,
     reEncryptMessagesForKeyChange,
     stripAttachedKey,
-    stripFileKey,
   } = useMessages();
   const [newMessage, setNewMessage] = useState("");
   const [isForwarding, setIsForwarding] = useState(false);
@@ -142,8 +141,7 @@ const ChatInterface = () => {
 
       if (messageId) {
         toast({ title: "Key Sent", description: "File downloaded & decryption key sent." });
-        // Strip the key so it's not persisted in history
-        await stripFileKey(messageId, activeItem.id);
+        // The key is stripped from our history once the message has been sent.
       }
     } catch (e) {
       console.error("Share failed:", e);
@@ -481,7 +479,7 @@ const ChatInterface = () => {
           }}
           onForwardSuccess={async () => {
             if (selectedMessage && selectedMessage.hasAttachedKey) {
-              await stripAttachedKey(selectedMessage.id, selectedMessage.contactId);
+              await stripAttachedKey(selectedMessage.id, selectedMessage.groupId || selectedMessage.contactId);
             }
           }}
         />

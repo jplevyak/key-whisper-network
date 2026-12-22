@@ -170,12 +170,14 @@ export const useMessagePolling = ({
             let groupName: string | undefined = undefined;
             let groupId: string | undefined = undefined;
             let hasAttachedKey = false;
+            let hasFileKey: boolean | undefined = undefined;
             try {
               const msg = JSON.parse(
                 await decryptMessage(receivedMsg.message, keyForDecryption),
               );
               groupName = msg.group;
               groupId = msg.groupId;
+              hasFileKey = !!msg.fileTransfer?.key;
               if (msg.introductionKey) {
                 hasAttachedKey = true;
               }
@@ -204,6 +206,7 @@ export const useMessagePolling = ({
             }
 
             messageForStorage.hasAttachedKey = hasAttachedKey;
+            messageForStorage.hasFileKey = hasFileKey;
 
             newlyReceivedMessages.push(messageForStorage as Message);
             messagesToAck.push({

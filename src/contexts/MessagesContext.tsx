@@ -16,6 +16,8 @@ import {
   mergeReceivedMessages,
   saveMessagesToStorage,
 } from "@/services/messageStorage";
+import { getLocalKey } from "@/services/localKey";
+import { nextRetryDelay } from "@/utils/retryDelay";
 import { putMessage } from "@/services/apiService"; // Import the new service
 import { useMessagePolling } from "@/hooks/useMessagePolling";
 import { useAuth } from "./AuthContext";
@@ -53,10 +55,13 @@ export interface Message {
   sent: boolean; // true if sent by user, false if received
   read: boolean;
   pending?: boolean; // True if the message is pending send to the server
+  deliveredTo?: string[]; // For a pending group message: IDs of members who already got it
   originalSenderId?: string; // ID of the original sender (for received group messages)
   forwarded?: boolean; // True if the message was forwarded
   forwardedPath?: string[]; // Array of contact IDs representing the forwarding path
   hasAttachedKey?: boolean; // Metadata to track if message has an attached key
+  hasFileKey?: boolean; // Whether it holds a file key. Undefined in messages from older versions
+  usesLocalKey?: boolean; // Encrypted with this device's own key (see getLocalKey)
 }
 
 interface MessagesContextType {
@@ -91,6 +96,7 @@ interface MessagesContextType {
 
   stripAttachedKey: (messageId: string, contactId: string) => Promise<void>;
   stripFileKey: (messageId: string, contactId: string) => Promise<void>;
+  stripAllKeys: (messageId: string, itemId: string) => Promise<void>;
   deleteAllMessages: () => void;
   pendingMessageCount: number;
 }
@@ -124,6 +130,11 @@ export const MessagesProvider = ({
   const [pendingMessageCount, setPendingMessageCount] = useState(0); // State for pending message count
   const [unreadMessageCount, setUnreadMessageCount] = useState(0); // State for unread message count
   const isSendingPendingRef = useRef(false); // Ref to track if sendPendingMessages is active
+  // Conversations whose last send failed, by item ID
+  const retriesRef = useRef(
+    new Map<string, { attempted: Set<string>; delay: number; retryAt: number }>(),
+  );
+  const isUpgradedRef = useRef(false); // Whether upgradeStoredMessages has run since loading
   // Fetching logic and refs moved to useMessagePolling hook
 
   // True only once stored messages have loaded. Until then nothing may be saved or received,
@@ -318,22 +329,9 @@ export const MessagesProvider = ({
           key,
         );
 
-        // Local Storage Encryption:
-        // We do not store the Introduction Key locally for the sender to prevent potential key reuse or leakage.
-        // However, we preserve the File Transfer metadata so the sender can reference the file they shared.
-        const messageContentForLocal: MessageContent = {
-          message: textContent,
-          fileTransfer: options?.fileTransfer,
-        };
-        const localEncryptedMessageBase64 = await encryptMessage(
-          JSON.stringify(messageContentForLocal),
-          key
-        );
-
         // We store the full message locally (including attached keys if any) initially to ensure `sendPendingMessages`
         // has the complete payload to send to the server.
-        // If an ephemeral key is attached, it will be stripped from the local storage *after* successful transmission
-        // via the `stripAttachedKey` mechanism triggered in `sendPendingMessages` or `useKeyExpiration`.
+        // Attached keys are stripped once it has been sent (see `sendPendingMessages`).
 
         const newMessageWithKey: Message = {
           id: `${localMessageIdBase}-c-${contact.id}`,
@@ -343,7 +341,8 @@ export const MessagesProvider = ({
           sent: true,
           read: true,
           pending: true,
-          hasAttachedKey: !!(options?.introductionKey)
+          hasAttachedKey: !!options?.introductionKey,
+          hasFileKey: !!options?.fileTransfer?.key,
         };
 
         setMessages((prev) => ({
@@ -374,37 +373,16 @@ export const MessagesProvider = ({
         return null;
       }
 
-      // For local display in sender's group chat
-      const firstMemberId = group.memberIds[0];
-      const firstMemberContact = listItems.find(
-        (i) => i.id === firstMemberId && i.itemType === "contact",
-      ) as Contact | undefined;
-      if (!firstMemberContact) {
-        toast({
-          title: "Group Error",
-          description: "First member of group not found for local encryption.",
-          variant: "destructive",
-        });
-        return null;
-      }
-      const keyForLocalEncryption = await getContactKey(firstMemberId);
-      if (!keyForLocalEncryption) {
-        toast({
-          title: "Encryption Error",
-          description: `Cannot get key for ${firstMemberContact.name} (for local group message).`,
-          variant: "destructive",
-        });
-        return null;
-      }
       const groupMessageContent: MessageContent = {
         message: textContent,
         group: group.name,
         groupId: group.id,
         introductionKey: options?.introductionKey,
+        fileTransfer: options?.fileTransfer,
       };
       const localEncryptedMessage = await encryptMessage(
         JSON.stringify(groupMessageContent),
-        keyForLocalEncryption,
+        await getLocalKey(),
       );
 
       const localGroupMessage: Message = {
@@ -416,6 +394,9 @@ export const MessagesProvider = ({
         sent: true,
         read: true,
         pending: true, // Initially pending, will be updated after attempts
+        hasAttachedKey: !!options?.introductionKey,
+        hasFileKey: !!options?.fileTransfer?.key,
+        usesLocalKey: true,
       };
       setMessages((prev) => ({
         ...prev,
@@ -478,43 +459,21 @@ export const MessagesProvider = ({
     message: Message,
   ): Promise<MessageContent | null> => {
     try {
-      let key: CryptoKey | null = null;
-      if (message.sent) {
-        // Message sent by the current user
-        if (message.groupId) {
-          // Sent to a group by the current user
-          const group = listItems.find(
-            (i) => i.id === message.groupId && i.itemType === "group",
-          ) as Group | undefined;
-          if (group && group.memberIds.length > 0) {
-            // Convention: content for sender's view (local copy) was encrypted with the first member's key.
-            // message.contactId is the groupId for the sender's local copy.
-            key = await getContactKey(group.memberIds[0]);
-          } else {
-            console.warn("[Could not decrypt - group/members missing for sent group message]");
-            return null;
-          }
-        } else {
-          // Sent 1-to-1 by the current user
-          // message.contactId is the recipient's ID. Key is recipient's key.
-          key = await getContactKey(message.contactId);
+      if (message.sent && message.groupId && !message.usesLocalKey) {
+        // Older versions used the key of whoever was the first member at the time.
+        const group = listItems.find((i) => i.id === message.groupId) as Group | undefined;
+        const contactIds = listItems.filter((i) => i.itemType === "contact").map((i) => i.id);
+        for (const id of new Set([...(group?.memberIds ?? []), ...contactIds])) {
+          const memberKey = await getContactKey(id);
+          const content = memberKey && (await _decryptMessageContent(message.content, memberKey));
+          if (content) return content;
         }
-      } else {
-        // Message received by the current user
-        if (message.groupId && message.originalSenderId) {
-          // Received message that is part of an existing group.
-          // message.contactId is the groupId. Key is the originalSenderId's key.
-          key = await getContactKey(message.originalSenderId);
-        } else if (message.groupContextName && message.contactId) {
-          // Received message from a contact, with a group context (group doesn't exist yet or was just a name).
-          // message.contactId is the actual sender's ID. Key is the sender's key.
-          key = await getContactKey(message.contactId);
-        } else if (message.contactId) {
-          // Standard 1-to-1 received message
-          // message.contactId is the sender's ID. Key is the sender's key.
-          key = await getContactKey(message.contactId);
-        }
+        return null;
       }
+
+      const key = message.usesLocalKey
+        ? await getLocalKey()
+        : await getContactKey(message.originalSenderId ?? message.contactId);
 
       if (!key) {
         return null;
@@ -568,107 +527,121 @@ export const MessagesProvider = ({
 
 
 
-  const stripAttachedKey = async (messageId: string, contactId: string) => {
-    const contactMessages = messages[contactId];
-    if (!contactMessages) return;
+  // Encrypts new content for a stored message. Returns the fields to update, or null if there is no key.
+  const encryptForStorage = async (
+    message: Message,
+    content: MessageContent,
+  ): Promise<Partial<Message> | null> => {
+    const usesLocalKey = message.sent && !!message.groupId;
+    const key = usesLocalKey
+      ? await getLocalKey()
+      : await getContactKey(message.originalSenderId ?? message.contactId);
+    if (!key) return null;
+    return {
+      content: await _encryptMessageContent(content, key),
+      usesLocalKey,
+      hasAttachedKey: !!content.introductionKey,
+      hasFileKey: !!content.fileTransfer?.key,
+    };
+  };
 
-    const message = contactMessages.find(m => m.id === messageId);
-    if (!message || !message.hasAttachedKey) return;
-
+  const stripKeys = async (
+    messageId: string,
+    itemId: string,
+    keys: { introduction?: boolean; file?: boolean },
+  ) => {
+    const message = messagesRef.current[itemId]?.find((m) => m.id === messageId);
+    if (!message) return;
     try {
-      const decryptedContent = await getDecryptedContent(message);
-      if (!decryptedContent) return;
-
-      // Strip keys
-      const strippedContent = { ...decryptedContent };
-
-      delete strippedContent.introductionKey;
-
-      // Re-encrypt
-      // Need to find the right key to encrypt with.
-      let encryptionKey: CryptoKey | null = null;
-      if (message.sent) {
-        // Sent by me.
-        encryptionKey = await getContactKey(contactId);
-      } else {
-        // Received by me.
-        // Use the stored key for the contactID.
-        encryptionKey = await getContactKey(contactId);
+      const content = await getDecryptedContent(message);
+      if (!content) return;
+      const stripped = { ...content };
+      if (keys.introduction) delete stripped.introductionKey;
+      if (keys.file && stripped.fileTransfer) {
+        stripped.fileTransfer = { ...stripped.fileTransfer };
+        delete stripped.fileTransfer.key;
       }
-
-      if (!encryptionKey) {
-        console.error("Could not find key to re-encrypt stripped message");
-        return;
-      }
-
-      const reEncryptedContent = await encryptMessage(JSON.stringify(strippedContent), encryptionKey);
-
-      setMessages(prev => ({
-        ...prev,
-        [contactId]: (prev[contactId] || []).map(m =>
-          m.id === messageId ? { ...m, content: reEncryptedContent, hasAttachedKey: false } : m
-        )
-      }));
-
-      console.log(`Stripped attached key from message ${messageId}`);
-
+      const update = await encryptForStorage(message, stripped);
+      if (update) updateMessageNow(itemId, messageId, (m) => ({ ...m, ...update }));
     } catch (e) {
-      console.error("Error stripping attached key:", e);
+      console.error("Error stripping keys from message:", e);
     }
   };
 
-  const stripFileKey = async (messageId: string, contactId: string) => {
-    const contactMessages = messages[contactId];
-    if (!contactMessages) return;
+  const stripAttachedKey = (messageId: string, itemId: string) =>
+    stripKeys(messageId, itemId, { introduction: true });
+  const stripFileKey = (messageId: string, itemId: string) =>
+    stripKeys(messageId, itemId, { file: true });
+  const stripAllKeys = (messageId: string, itemId: string) =>
+    stripKeys(messageId, itemId, { introduction: true, file: true });
 
-    const message = contactMessages.find(m => m.id === messageId);
-    if (!message) return;
-
-    try {
-      const decryptedContent = await getDecryptedContent(message);
-      if (!decryptedContent || !decryptedContent.fileTransfer?.key) return;
-
-      const strippedContent = { ...decryptedContent };
-      if (strippedContent.fileTransfer) {
-        strippedContent.fileTransfer = { ...strippedContent.fileTransfer };
-        delete strippedContent.fileTransfer.key;
-      }
-
-      let encryptionKey: CryptoKey | null = null;
-      if (message.sent) {
-        if (message.groupId) {
-          const group = listItems.find(i => i.id === message.groupId && i.itemType === "group") as Group;
-          if (group && group.memberIds.length > 0) encryptionKey = await getContactKey(group.memberIds[0]);
-        } else {
-          encryptionKey = await getContactKey(contactId);
-        }
-      } else {
-        if (message.groupId && message.originalSenderId) {
-          encryptionKey = await getContactKey(message.originalSenderId);
-        } else if (message.contactId) {
-          encryptionKey = await getContactKey(message.contactId);
-        }
-      }
-
-      if (!encryptionKey) {
-        console.error("Could not find key to re-encrypt stripped file message");
-        return;
-      }
-
-      const reEncryptedContent = await encryptMessage(JSON.stringify(strippedContent), encryptionKey);
-
-      setMessages(prev => ({
-        ...prev,
-        [contactId]: (prev[contactId] || []).map(m =>
-          m.id === messageId ? { ...m, content: reEncryptedContent } : m
-        )
-      }));
-
-      console.log(`Stripped file key from message ${messageId}`);
-
-    } catch (e) {
-      console.error("Error stripping file key:", e);
+  // Brings messages from older versions up to date: records which ones hold a file key, and moves
+  // sent group messages to the local key while a member's key can still decrypt them.
+  const upgradeStoredMessages = async () => {
+    const updates = new Map<string, { from: string; update: Partial<Message> }>();
+    for (const message of Object.values(messagesRef.current).flat()) {
+      const needsLocalKey = message.sent && !!message.groupId && !message.usesLocalKey;
+      if (message.hasFileKey !== undefined && !needsLocalKey) continue;
+      const content = await getDecryptedContent(message);
+      if (!content) continue;
+      const update = needsLocalKey
+        ? await encryptForStorage(message, content)
+        : { hasFileKey: !!content.fileTransfer?.key };
+      if (update) updates.set(message.id, { from: message.content, update });
     }
+    if (updates.size === 0) return;
+    setMessages((prev) =>
+      Object.fromEntries(
+        Object.entries(prev).map(([itemId, list]) => [
+          itemId,
+          list.map((m) => {
+            const entry = updates.get(m.id);
+            // Skip messages that changed in the meantime.
+            return entry && entry.from === m.content ? { ...m, ...entry.update } : m;
+          }),
+        ]),
+      ),
+    );
+  };
+
+  useEffect(() => {
+    if (!isLoaded) {
+      isUpgradedRef.current = false;
+    } else if (!isUpgradedRef.current && listItems.length > 0) {
+      isUpgradedRef.current = true;
+      upgradeStoredMessages().catch((e) => console.error("Could not upgrade stored messages:", e));
+    }
+  });
+
+  // Updates a message so that messagesRef reflects it as soon as this returns. Otherwise the next
+  // sendPendingMessages run could still see a message as unsent and send it again.
+  const updateMessageNow = (
+    itemId: string,
+    messageId: string,
+    update: (message: Message) => Message,
+  ) => {
+    flushSync(() =>
+      setMessages((prev) =>
+        prev[itemId]
+          ? {
+              ...prev,
+              [itemId]: prev[itemId].map((m) => (m.id === messageId ? update(m) : m)),
+            }
+          : prev,
+      ),
+    );
+  };
+
+  // Doubles the wait after each round that leaves messages unsent, and resets once all are sent.
+  const recordSendResult = (itemId: string, attempted: Message[]) => {
+    const ids = new Set(attempted.map((m) => m.id));
+    const failed = messagesRef.current[itemId]?.some((m) => m.pending && ids.has(m.id));
+    if (!failed) {
+      retriesRef.current.delete(itemId);
+      return;
+    }
+    const delay = nextRetryDelay(retriesRef.current.get(itemId)?.delay);
+    retriesRef.current.set(itemId, { attempted: ids, delay, retryAt: Date.now() + delay });
   };
 
   // Send pending messages
@@ -685,9 +658,8 @@ export const MessagesProvider = ({
 
     try {
       let changesMadeOverall = false;
-      // Operate on a snapshot of messages to avoid issues with state updates during the async loop.
-      // The actual updates will use setMessages(prev => ...) to ensure they are based on the latest state.
-      const currentMessagesSnapshot = { ...messages };
+      // Operate on a snapshot of the latest messages, which may be newer than this closure's.
+      const currentMessagesSnapshot = messagesRef.current;
 
       for (const itemIdKey in currentMessagesSnapshot) {
         if (
@@ -713,6 +685,17 @@ export const MessagesProvider = ({
 
         if (pendingMessagesInItem.length === 0) continue;
 
+        // While waiting to retry, only a new message triggers an attempt. The whole conversation
+        // is then retried in order, so that messages don't overtake each other.
+        const retry = retriesRef.current.get(itemIdKey);
+        if (
+          retry &&
+          Date.now() < retry.retryAt &&
+          pendingMessagesInItem.every((m) => retry.attempted.has(m.id))
+        ) {
+          continue;
+        }
+
         console.log(
           `sendPendingMessages: Processing ${pendingMessagesInItem.length} pending messages for ${item.itemType} ${item.name} (ID: ${itemIdKey})`,
         );
@@ -724,6 +707,7 @@ export const MessagesProvider = ({
             console.warn(
               `sendPendingMessages: Key not found for contact ${contact.name}, skipping messages.`,
             );
+            recordSendResult(itemIdKey, pendingMessagesInItem);
             continue;
           }
           let contactMessagesUpdated = false;
@@ -737,24 +721,13 @@ export const MessagesProvider = ({
               );
               // Update this specific message's pending status using functional update
               // AND strip the key if it was a sender-side attached key
-              const wasAttached = message.hasAttachedKey;
+              const hadKey = message.hasAttachedKey || message.hasFileKey;
 
-              setMessages(prev => ({
-                ...prev,
-                [contact.id]: (prev[contact.id] || []).map(m => {
-                  if (m.id !== message.id) return m;
+              // An attached key is stripped right after this.
+              updateMessageNow(contact.id, message.id, (m) => ({ ...m, pending: false }));
 
-                  // Mark as not pending.
-                  // If it had an attached key, we will strip it immediately after this using stripAttachedKey
-                  // to ensure it is not persisted in local storage.
-                  return { ...m, pending: false };
-                })
-              }));
-
-              if (wasAttached) {
-                // Post-send cleanup: Strip the key to enforce ephemeral nature.
-                stripAttachedKey(message.id, contact.id).catch(e => console.error("Failed to strip key after send", e));
-              }
+              // Post-send cleanup: Strip the key to enforce ephemeral nature.
+              if (hadKey) await stripAllKeys(message.id, contact.id);
 
               contactMessagesUpdated = true; // Flag that at least one message was processed
             } catch (sendError: any) {
@@ -796,7 +769,9 @@ export const MessagesProvider = ({
             }
 
             let allMemberSendsSuccessful = true;
+            const deliveredTo = new Set(message.deliveredTo);
             for (const memberId of group.memberIds) {
+              if (deliveredTo.has(memberId)) continue; // Only retry members who don't have it yet
               const memberContact = listItems.find(
                 (i) => i.id === memberId && i.itemType === "contact",
               ) as Contact | undefined;
@@ -822,6 +797,11 @@ export const MessagesProvider = ({
                 );
                 const requestId = await getPutRequestId(memberContact.id);
                 await putMessage(requestId, encryptedMessageForMember);
+                deliveredTo.add(memberId);
+                updateMessageNow(group.id, message.id, (m) => ({
+                  ...m,
+                  deliveredTo: [...deliveredTo],
+                }));
               } catch (memberError: any) {
                 if (memberError.message && memberError.message.startsWith("API error")) {
                   console.error(
@@ -841,21 +821,24 @@ export const MessagesProvider = ({
                 `sendPendingMessages: Successfully sent group message ID: ${message.id} to all members of ${group.name}`,
               );
               // Update this specific message's pending status using functional update
-              setMessages(prev => ({
-                ...prev,
-                [group.id]: (prev[group.id] || []).map(m =>
-                  m.id === message.id ? { ...m, pending: false } : m
-                ),
+              updateMessageNow(group.id, message.id, (m) => ({
+                ...m,
+                pending: false,
+                deliveredTo: undefined,
               }));
+              if (message.hasAttachedKey || message.hasFileKey) {
+                await stripAllKeys(message.id, group.id);
+              }
               groupMessagesLocallyUpdated = true;
             } else {
               console.warn(
-                `sendPendingMessages: Group message ID: ${message.id} was not successful for all members. It remains pending.`,
+                `sendPendingMessages: Group message ID: ${message.id} was not successful for all members. It will be retried for the others.`,
               );
             }
           }
           if (groupMessagesLocallyUpdated) changesMadeOverall = true;
         }
+        recordSendResult(itemIdKey, pendingMessagesInItem);
       }
       // No explicit overall setMessages(newState) needed if all updates are functional.
       // The changesMadeOverall flag can be used for logging or other side effects if necessary.
@@ -886,7 +869,7 @@ export const MessagesProvider = ({
     // However, since they are stable utils, they don't need to be in the dep array.
     // If they were context methods, they would be.
     pendingMessageCount, // Added dependency
-    stripAttachedKey, // Added dependency
+    stripAllKeys,
   ]);
 
   useEffect(() => {
@@ -896,6 +879,13 @@ export const MessagesProvider = ({
 
     return () => clearInterval(intervalId);
   }, [sendPendingMessages]);
+
+  // Don't wait out the delay once the network is back.
+  useEffect(() => {
+    const retryNow = () => retriesRef.current.clear();
+    window.addEventListener("online", retryNow);
+    return () => window.removeEventListener("online", retryNow);
+  }, []);
 
   const moveContextualMessagesToGroup = async (
     sourceContactId: string,
@@ -1059,7 +1049,7 @@ export const MessagesProvider = ({
           const reEncryptedGroupMessages: Message[] = [];
           for (const msg of groupMessages) {
             // Only re-encrypt messages sent BY this contact within the group
-            if (!msg.sent && msg.originalSenderId === contactId) {
+            if (!msg.sent && (msg.originalSenderId ?? msg.contactId) === contactId) {
               const decrypted = await _decryptMessageContent(
                 msg.content,
                 oldKey,
@@ -1131,6 +1121,7 @@ export const MessagesProvider = ({
 
         stripAttachedKey,
         stripFileKey, // Added
+        stripAllKeys,
         deleteAllMessages, // Added
         pendingMessageCount, // Added
       }}

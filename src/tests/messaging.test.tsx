@@ -1,125 +1,28 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { act, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
-import { ContactsProvider, useContacts } from "@/contexts/ContactsContext";
-import { MessagesProvider, useMessages } from "@/contexts/MessagesContext";
-import {
-  encryptMessage,
-  exportKey,
-  generateAESKey,
-  generateStableRequestId,
-  importKey,
-} from "@/utils/encryption";
 import { loadMessagesFromStorage } from "@/services/messageStorage";
+import { generateAESKey } from "@/utils/encryption";
 import { db } from "@/utils/indexedDB";
 import { secureStorage } from "@/utils/secureStorage";
+import { auth } from "./auth-state";
+import { deliver, renderApp, server, settle, setupApp, storedMessage, storeHistory } from "./harness";
 
-const auth = vi.hoisted(() => ({
-  isAuthenticated: true,
-  isSecurityContextEstablished: true,
-}));
-vi.mock("@/contexts/AuthContext", () => ({ useAuth: () => ({ ...auth }) }));
-
-type ServerMessage = { message_id: string; message: string; timestamp: string };
-let queue: ServerMessage[];
-let acked: string[];
-let onAck: () => Promise<void>;
-let onDeliver: () => void;
-let key: CryptoKey;
-let requestId: string;
-
-const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
-
-beforeEach(async () => {
-  auth.isAuthenticated = auth.isSecurityContextEstablished = true;
-  queue = [];
-  acked = [];
-  onAck = async () => {};
-  onDeliver = () => {};
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (url: string, init: RequestInit) => {
-      if (url === "/api/ack-messages") {
-        await onAck();
-        const { acks } = JSON.parse(init.body as string);
-        acked.push(...acks.map((a: ServerMessage) => a.timestamp));
-        queue = queue.filter((m) => !acked.includes(m.timestamp));
-        return json({});
-      }
-      if (url === "/api/get-messages" && queue.length > 0) {
-        onDeliver();
-        return json({ results: queue });
-      }
-      return new Promise<Response>((_, reject) =>
-        init.signal?.addEventListener("abort", () =>
-          reject(new DOMException("Aborted", "AbortError")),
-        ),
-      );
-    }),
-  );
-
-  await secureStorage.init();
-  const keyData = await exportKey(await generateAESKey());
-  key = await importKey(keyData);
-  requestId = await generateStableRequestId(false, keyData);
-  await db.set("keys", "c1", key);
-  await db.set(
-    "contacts",
-    "all",
-    JSON.stringify([
-      {
-        id: "c1",
-        name: "Alice",
-        avatar: "",
-        itemType: "contact",
-        userGeneratedKey: true,
-        getRequestId: requestId,
-        putRequestId: "put",
-      },
-    ]),
-  );
-  await db.set("groups", "all", JSON.stringify([{ id: "g1", itemType: "group", name: "G", memberIds: ["c1"] }]));
+vi.mock("@/contexts/AuthContext", async () => {
+  const { auth } = await import("./auth-state");
+  return { useAuth: () => ({ ...auth }) };
 });
 
-const deliver = async (content: object, timestamp = "2026-01-02T00:00:00Z") => {
-  queue.push({
-    message_id: requestId,
-    message: await encryptMessage(JSON.stringify(content), key),
-    timestamp,
-  });
-};
-
-const storedMessage = {
-  id: "old",
-  contactId: "c1",
-  content: "old",
-  timestamp: "2026-01-01T00:00:00Z",
-  sent: false,
-  read: true,
-};
-const storeHistory = () =>
-  db.set("messages", "all", JSON.stringify({ c1: [storedMessage] }));
-
-const renderApp = () =>
-  renderHook(() => ({ ...useContacts(), ...useMessages() }), {
-    wrapper: ({ children }: { children: ReactNode }) => (
-      <ContactsProvider>
-        <MessagesProvider>{children}</MessagesProvider>
-      </ContactsProvider>
-    ),
-  });
-
-const settle = (ms = 100) => act(() => new Promise((r) => setTimeout(r, ms)));
+beforeEach(setupApp);
 
 it("stores a message with an emoji group name before acknowledging it", async () => {
   await storeHistory();
   await deliver({ message: "hi", group: "Family 🏠", groupId: "unknown" });
   let storedAtAck: Awaited<ReturnType<typeof loadMessagesFromStorage>> = null;
-  onAck = async () => {
+  server.onAck = async () => {
     storedAtAck = await loadMessagesFromStorage();
   };
   renderApp();
-  await waitFor(() => expect(acked).toHaveLength(1), { timeout: 3000 });
+  await waitFor(() => expect(server.acked).toHaveLength(1), { timeout: 3000 });
   expect(storedAtAck!.c1).toHaveLength(2);
   expect(storedAtAck!.c1[1].groupContextName).toBe("Family 🏠");
 });
@@ -134,7 +37,7 @@ it("does not acknowledge messages that could not be saved", async () => {
   const { result } = renderApp();
   await waitFor(() => expect(result.current.messages.c1).toHaveLength(1), { timeout: 3000 });
   await settle(200);
-  expect(acked).toEqual([]);
+  expect(server.acked).toEqual([]);
 });
 
 it("keeps the history when a batch arrives during logout", async () => {
@@ -142,7 +45,7 @@ it("keeps the history when a batch arrives during logout", async () => {
   await deliver({ message: "hi" });
   const { rerender } = renderApp();
   await new Promise<void>((resolve) => {
-    onDeliver = () => {
+    server.onDeliver = () => {
       auth.isAuthenticated = auth.isSecurityContextEstablished = false;
       rerender();
       resolve();
