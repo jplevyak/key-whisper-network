@@ -1,4 +1,4 @@
-import { generateLocalKey } from "@/utils/encryption";
+import { exportKey, generateAESKey, importKey } from "@/utils/encryption";
 import { db } from "@/utils/indexedDB";
 
 const LOCAL_KEY_ID = "local";
@@ -7,9 +7,9 @@ let inFlight: Promise<CryptoKey> | null = null;
 const loadOrCreate = async (): Promise<CryptoKey> => {
   const stored = await db.get("keys", LOCAL_KEY_ID);
   if (stored) return stored.cryptoKey;
-  const key = await generateLocalKey();
-  await db.set("keys", LOCAL_KEY_ID, key);
-  return key;
+  const keyData = await exportKey(await generateAESKey());
+  await db.set("keys", LOCAL_KEY_ID, keyData);
+  return importKey(keyData);
 };
 
 /**

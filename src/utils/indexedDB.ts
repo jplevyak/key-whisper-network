@@ -1,5 +1,4 @@
 import { secureStorage } from "./secureStorage";
-import { importKey } from "./encryption"; // Removed arrayBufferToBase64, base64ToArrayBuffer
 
 interface DBSchema {
   contacts: {
@@ -12,7 +11,8 @@ interface DBSchema {
   };
   keys: {
     id: string;
-    // value can be a CryptoKey (new format) or an encrypted string (old format)
+    // Encrypted by secureStorage.wrapKey. Older versions stored a CryptoKey, which browsers keep
+    // unencrypted on disk and which can't be converted, because it is non-extractable.
     value: CryptoKey | string;
   };
   groups: {
@@ -127,32 +127,19 @@ export class IndexedDBManager {
   async set<T extends keyof DBSchema>(
     store: T,
     id: string,
-    value: T extends "keys" ? CryptoKey : string, // This type signature is correct
+    value: string, // For "keys", the key as base64
   ): Promise<void> {
     await this.init();
     if (!this.db) throw new Error("Database not initialized");
 
-    let valueToStore: CryptoKey | string;
-
-    if (store === "keys") {
-      // Store CryptoKey directly for the "keys" store
-      if (!(value instanceof CryptoKey)) {
-        throw new Error(`Invalid value type for store ${store}. Expected CryptoKey.`);
-      }
-      valueToStore = value;
-    } else {
-      // For other stores, encrypt the string value
-      if (typeof value !== 'string') {
-        throw new Error(`Invalid value type for store ${store}. Expected string.`);
-      }
-      valueToStore = await secureStorage.encrypt(value as string);
-    }
+    const valueToStore =
+      store === "keys"
+        ? await secureStorage.wrapKey(id, value)
+        : await secureStorage.encrypt(value);
 
     return new Promise((resolve, reject) => {
       const transaction = this.db!.transaction(store, "readwrite");
       const objectStore = transaction.objectStore(store);
-      // For "keys", valueToStore is CryptoKey; for others, it's an encrypted string.
-      // IndexedDB can store CryptoKey objects directly.
       objectStore.put({ id, value: valueToStore });
 
       // Wait for the commit: a successful request can still be rolled back (e.g. quota exceeded).
@@ -187,11 +174,17 @@ export class IndexedDBManager {
     }
   }
 
+  /** IDs of keys stored unencrypted by older versions. */
+  async getUnprotectedKeyIds(): Promise<string[]> {
+    const items = await this.getAllItemsInStore("keys");
+    return items.filter(({ value }) => typeof value !== "string").map(({ id }) => id);
+  }
+
   async get<T extends keyof DBSchema>(
     store: T,
     id: string,
   ): Promise<
-    (T extends "keys" ? { cryptoKey: CryptoKey; keyDataString?: string } | null : string | null)
+    (T extends "keys" ? { cryptoKey: CryptoKey } | null : string | null)
   > {
     await this.init();
     if (!this.db) throw new Error("Database not initialized");
@@ -212,27 +205,13 @@ export class IndexedDBManager {
 
         if (store === "keys") {
           if (storedRecordValue instanceof CryptoKey) {
-            // New format: CryptoKey stored directly
-            resolve({ cryptoKey: storedRecordValue } as any);
-          } else if (typeof storedRecordValue === 'string') {
-            // Old format: encrypted keyDataString
-            console.warn(`Key ${id} is in old string format. Attempting decryption and import.`);
-            try {
-              const keyDataString = await secureStorage.decrypt(storedRecordValue);
-              if (keyDataString) {
-                const importedOldKey = await importKey(keyDataString);
-                resolve({ cryptoKey: importedOldKey, keyDataString } as any);
-              } else {
-                console.error(`Failed to decrypt old format key string for ${id}.`);
-                resolve(null);
-              }
-            } catch (decryptError) {
-              console.error(`Error decrypting old format key string for ${id}:`, decryptError);
-              resolve(null);
-            }
-          } else {
-            console.error(`Unexpected data type in 'keys' store for id ${id}:`, typeof storedRecordValue);
-            resolve(null);
+            resolve({ cryptoKey: storedRecordValue } as any); // Stored by an older version
+            return;
+          }
+          try {
+            resolve({ cryptoKey: await secureStorage.unwrapKey(id, storedRecordValue) } as any);
+          } catch (error) {
+            reject(error);
           }
         } else {
           // For other stores (contacts, messages, groups), value should be an encrypted string

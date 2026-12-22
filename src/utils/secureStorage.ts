@@ -1,7 +1,7 @@
 import { fromByteArray, toByteArray } from "base64-js";
 // Import the default db instance and alias it
 import { db as defaultDbManager, type IndexedDBManager as IDBManagerType, STORES as APP_STORES } from "./indexedDB";
-import { importKey } from "./encryption";
+import { base64ToArrayBuffer } from "./encryption";
 
 
 /** Thrown when stored data exists but cannot be decrypted with the current key. */
@@ -11,6 +11,13 @@ export class UnreadableDataError extends Error {
     this.name = "UnreadableDataError";
   }
 }
+
+// Marks a contact key encrypted by wrapKey. Not a base64 character, so older formats never match.
+const WRAPPED_KEY_PREFIX = "k1:";
+const AES_256_KEY_BYTES = 32;
+
+/** Ties a wrapped key to its record, so that stored keys can't be swapped between contacts. */
+const wrappedKeyContext = (id: string) => new TextEncoder().encode(`key:${id}`);
 
 // A utility for encrypting/decrypting data with a non-extractable key
 export class SecureStorage {
@@ -69,19 +76,25 @@ export class SecureStorage {
       for (const store of APP_STORES) {
         for (const { id, value } of await dbManager.getAllItemsInStore(store)) {
           if (typeof value !== "string" || value.length === 0) continue; // CryptoKeys are stored directly
-          let decrypted: string;
+          const isWrapped = store === "keys" && value.startsWith(WRAPPED_KEY_PREFIX);
+          const read = async (key: CryptoKey): Promise<string | Uint8Array> =>
+            isWrapped ? this.unwrapToBytes(key, id, value) : this.decryptWith(key, value);
+          let decrypted: string | Uint8Array;
           let usesOldKey = true;
           try {
-            decrypted = await this.decryptWith(oldKey, value);
+            decrypted = await read(oldKey);
           } catch {
-            decrypted = await this.decryptWith(newKey, value);
+            decrypted = await read(newKey);
             usesOldKey = false;
           }
           if (store === "keys") {
-            // Old format: an encrypted key string. Convert it to a CryptoKey.
-            updates.push({ store, id, value: await importKey(decrypted) });
+            // Also converts the oldest format, an encrypted base64 string.
+            if (usesOldKey || !isWrapped) {
+              const bytes = typeof decrypted === "string" ? base64ToArrayBuffer(decrypted) : decrypted;
+              updates.push({ store, id, value: await this.wrapBytes(newKey, id, bytes) });
+            }
           } else if (usesOldKey) {
-            updates.push({ store, id, value: await this.encryptWith(newKey, decrypted) });
+            updates.push({ store, id, value: await this.encryptWith(newKey, decrypted as string) });
           }
         }
       }
@@ -138,7 +151,7 @@ export class SecureStorage {
         length: 256,
       },
       false, // Key is not extractable
-      ["encrypt", "decrypt"],
+      ["encrypt", "decrypt", "unwrapKey"],
     );
 
     // Store key in IndexedDB
@@ -200,17 +213,20 @@ export class SecureStorage {
     return this.encryptWith(this.encryptionKey, data);
   }
 
-  private async encryptWith(key: CryptoKey, data: string): Promise<string> {
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const encodedData = new TextEncoder().encode(data);
+  private encryptWith(key: CryptoKey, data: string): Promise<string> {
+    return this.encryptBytes(key, new TextEncoder().encode(data));
+  }
 
+  private async encryptBytes(
+    key: CryptoKey,
+    data: Uint8Array,
+    additionalData = new Uint8Array(),
+  ): Promise<string> {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
     const encryptedData = await crypto.subtle.encrypt(
-      {
-        name: "AES-GCM",
-        iv,
-      },
+      { name: "AES-GCM", iv, additionalData },
       key,
-      encodedData,
+      data as BufferSource,
     );
 
     // Combine IV and encrypted data
@@ -229,24 +245,75 @@ export class SecureStorage {
   }
 
   private async decryptWith(key: CryptoKey, encryptedData: string): Promise<string> {
+    return new TextDecoder().decode(await this.decryptBytes(key, encryptedData));
+  }
+
+  private async decryptBytes(
+    key: CryptoKey,
+    encryptedData: string,
+    additionalData = new Uint8Array(),
+  ): Promise<Uint8Array> {
     try {
       const combined = toByteArray(encryptedData);
-      const iv = combined.slice(0, 12);
-      const data = combined.slice(12);
-
       const decrypted = await crypto.subtle.decrypt(
-        {
-          name: "AES-GCM",
-          iv,
-        },
+        { name: "AES-GCM", iv: combined.slice(0, 12), additionalData },
         key,
-        data,
+        combined.slice(12),
       );
-
-      return new TextDecoder().decode(decrypted);
+      return new Uint8Array(decrypted);
     } catch {
       throw new UnreadableDataError();
     }
+  }
+
+  private async wrapBytes(key: CryptoKey, id: string, keyBytes: Uint8Array): Promise<string> {
+    if (keyBytes.length !== AES_256_KEY_BYTES) {
+      throw new Error("Expected a 256-bit key.");
+    }
+    return WRAPPED_KEY_PREFIX + (await this.encryptBytes(key, keyBytes, wrappedKeyContext(id)));
+  }
+
+  private unwrapToBytes(key: CryptoKey, id: string, wrapped: string): Promise<Uint8Array> {
+    return this.decryptBytes(key, wrapped.slice(WRAPPED_KEY_PREFIX.length), wrappedKeyContext(id));
+  }
+
+  /** Encrypts a contact key, given as base64, for storage under this ID. */
+  async wrapKey(id: string, keyData: string): Promise<string> {
+    if (!this.encryptionKey) {
+      throw new Error("SecureStorage not initialized. Call init() or initializeWithKey() first.");
+    }
+    return this.wrapBytes(this.encryptionKey, id, base64ToArrayBuffer(keyData));
+  }
+
+  /** Reverses wrapKey. The result is non-extractable. Also reads the oldest format. */
+  async unwrapKey(id: string, stored: string): Promise<CryptoKey> {
+    const key = this.encryptionKey;
+    if (!key) {
+      throw new Error("SecureStorage not initialized. Call init() or initializeWithKey() first.");
+    }
+    const usages: KeyUsage[] = ["encrypt", "decrypt"];
+    if (stored.startsWith(WRAPPED_KEY_PREFIX) && key.usages.includes("unwrapKey")) {
+      // The key's bytes never become visible to JavaScript this way.
+      const combined = toByteArray(stored.slice(WRAPPED_KEY_PREFIX.length));
+      try {
+        return await crypto.subtle.unwrapKey(
+          "raw",
+          combined.slice(12),
+          key,
+          { name: "AES-GCM", iv: combined.slice(0, 12), additionalData: wrappedKeyContext(id) },
+          "AES-GCM",
+          false,
+          usages,
+        );
+      } catch {
+        throw new UnreadableDataError();
+      }
+    }
+    // Standard keys created by older versions don't allow unwrapKey.
+    const bytes = stored.startsWith(WRAPPED_KEY_PREFIX)
+      ? await this.unwrapToBytes(key, id, stored)
+      : base64ToArrayBuffer(await this.decryptWith(key, stored));
+    return crypto.subtle.importKey("raw", bytes as BufferSource, "AES-GCM", false, usages);
   }
 
   async deleteOwnDatabase(): Promise<void> {

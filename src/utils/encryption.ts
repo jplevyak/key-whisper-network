@@ -15,10 +15,6 @@ export const generateAESKey = async (): Promise<CryptoKey> => {
   );
 };
 
-// Generate an AES-256 key that never leaves this device
-export const generateLocalKey = (): Promise<CryptoKey> =>
-  window.crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-
 // Export the key to raw format for QR code generation
 export const exportKey = async (key: CryptoKey): Promise<string> => {
   const exported = await window.crypto.subtle.exportKey("raw", key);
@@ -341,7 +337,7 @@ export const deriveEncryptionKeyFromPrf = async (
       await crypto.subtle.importKey("raw", prk, "HKDF", false, ["deriveKey"]), // Import PRK for deriveKey
       { name: "AES-GCM", length: keyLengthBytes * 8 }, // Algorithm and length for the derived key
       false, // Make non-exportable, consistent with SecureStorage's own keys
-      ["encrypt", "decrypt"] // Key usages
+      ["encrypt", "decrypt", "unwrapKey"] // unwrapKey is for stored contact keys
     );
     console.log("Derived encryption key (non-exportable)");
     return derivedKey;

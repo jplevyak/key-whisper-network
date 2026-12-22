@@ -59,6 +59,8 @@ interface ContactsContextType {
   getGetRequestId: (contactId: string) => Promise<string | null>; // For fetching messages
   getPutRequestId: (contactId: string) => Promise<string | null>; // For sending messages
   generateContactKey: () => Promise<string>; // For contacts
+  // Contacts whose key an older version stored unencrypted. Only a new key can fix this.
+  unprotectedKeyIds: string[];
   deleteContact: (contactId: string) => void; // Handles both contacts and groups
   updateContact: (contactId: string, updates: Partial<Contact>) => void;
   updateGroup: (
@@ -95,6 +97,7 @@ export const ContactsProvider = ({
   // True only once stored contacts and groups have loaded. Until then nothing may be saved,
   // because that would overwrite them.
   const [isDbInitialized, setIsDbInitialized] = useState(false);
+  const [unprotectedKeyIds, setUnprotectedKeyIds] = useState<string[]>([]);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const { isAuthenticated, isSecurityContextEstablished } = useAuth(); // Get auth and security status
 
@@ -150,7 +153,12 @@ export const ContactsProvider = ({
           ? JSON.parse(storedGroupsData)
           : [];
 
+        const unprotectedIds = await db.getUnprotectedKeyIds();
+
         if (cancelled) return;
+        setUnprotectedKeyIds(
+          loadedContacts.map((c) => c.id).filter((id) => unprotectedIds.includes(id)),
+        );
         setListItems([...loadedContacts, ...loadedGroups]);
         setIsDbInitialized(true);
       } catch (error) {
@@ -264,8 +272,7 @@ export const ContactsProvider = ({
       return null;
     }
     try {
-      // Import key as non-extractable for in-memory cache and for DB storage.
-      // db.set will handle wrapping this non-extractable key using "jwk" format.
+      // Non-extractable, for the in-memory cache.
       const nonExtractableCryptoKey = await importKey(keyData);
 
       // Generate request IDs using the original keyData string
@@ -274,8 +281,7 @@ export const ContactsProvider = ({
 
       const contactId = `contact-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 
-      // Store the non-extractable CryptoKey in IndexedDB; db.set will handle wrapping.
-      await db.set("keys", contactId, nonExtractableCryptoKey);
+      await db.set("keys", contactId, keyData); // Encrypts it
 
       // Create the new contact
       const newContact: Contact = {
@@ -354,7 +360,10 @@ export const ContactsProvider = ({
 
     // Try fetching key using contact.id if we have the IDs but missing the key in memory
     if (!cryptoKey && putRequestId && getRequestId) {
-      const keyResult = await db.get("keys", contact.id);
+      const keyResult = await db.get("keys", contact.id).catch((error) => {
+        console.error(`Could not read the key for contact ${contact.id}:`, error);
+        return null;
+      });
       if (keyResult && keyResult.cryptoKey) {
         cryptoKey = keyResult.cryptoKey;
         if (!contactKeys.has(contact.id)) {
@@ -441,6 +450,7 @@ export const ContactsProvider = ({
         newContactKeys.delete(contact.id); // Use contact.id
         setContactKeys(newContactKeys);
         // Asynchronously delete the key from DB, don't block UI updates
+        setUnprotectedKeyIds((prev) => prev.filter((id) => id !== contact.id));
         db.delete("keys", contact.id).catch((error) => { // Use contact.id
           console.error("Error deleting contact key from DB:", error);
         });
@@ -537,11 +547,11 @@ export const ContactsProvider = ({
     try {
       oldKey = await getContactKey(contactId); // Get OLD key (non-extractable) before updating
 
-      // Import new key as non-extractable for cache, return, and DB storage (via "jwk" wrapping)
+      // Import new key as non-extractable for cache and return
       newNonExtractableCryptoKey = await importKey(newKeyData);
 
-      // Store the non-extractable CryptoKey in DB; db.set handles wrapping.
-      await db.set("keys", contact.id, newNonExtractableCryptoKey!);
+      await db.set("keys", contact.id, newKeyData); // Encrypts it
+      setUnprotectedKeyIds((prev) => prev.filter((id) => id !== contact.id));
 
       // Update the key in memory cache with the non-extractable version
       setContactKeys((prev) => new Map(prev).set(contact.id, newNonExtractableCryptoKey!));
@@ -597,6 +607,7 @@ export const ContactsProvider = ({
         getGetRequestId,
         getPutRequestId,
         generateContactKey,
+        unprotectedKeyIds,
         deleteContact, // This now handles both based on itemType for deletion from listItems
         updateContact,
         updateGroup,

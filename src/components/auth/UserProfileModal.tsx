@@ -22,6 +22,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/contexts/AuthContext";
 import { secureStorage } from "@/utils/secureStorage"; // Import secureStorage
+import { useContacts } from "@/contexts/ContactsContext";
 import { useMessages, Message } from "@/contexts/MessagesContext"; // Import Message type
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Badge } from "@/components/ui/badge"; // For displaying PRF status
@@ -35,6 +36,10 @@ interface UserProfileModalProps {
 const UserProfileModal = ({ isOpen, onClose }: UserProfileModalProps) => {
   const { username, supportsPasskeys, hasPasskey, deleteEverything, upgradeToPrf, upgradeToPrfWithNewPasskey, isLoading, isUsingDerivedKey } = useAuth();
   const { messages: allMessagesData, deleteAllMessages } = useMessages();
+  const { listItems, unprotectedKeyIds } = useContacts();
+  const unprotectedNames = listItems
+    .filter((item) => unprotectedKeyIds.includes(item.id))
+    .map((item) => item.name);
 
   // Calculate aggregate message stats
   let totalSent = 0;
@@ -107,6 +112,12 @@ const UserProfileModal = ({ isOpen, onClose }: UserProfileModalProps) => {
               {isUsingDerivedKey && (
                 <p className="text-xs text-muted-foreground">
                   Your local database is encrypted with a key derived from your passkey&apos;s PRF extension.
+                </p>
+              )}
+              {isUsingDerivedKey && unprotectedNames.length > 0 && (
+                <p className="text-xs text-destructive">
+                  Keys saved by an older version are not protected by your passkey for:{" "}
+                  {unprotectedNames.join(", ")}. Open each contact&apos;s profile to set up a new key.
                 </p>
               )}
               {!isUsingDerivedKey && (

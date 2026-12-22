@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { useAuth } from "@/contexts/AuthContext";
 import { useContacts } from "@/contexts/ContactsContext";
 import { useMessages } from "@/contexts/MessagesContext";
 import { Contact } from "@/contexts/ContactsContext";
@@ -32,8 +33,14 @@ interface ContactProfileProps {
 }
 
 const ContactProfile = ({ contact, isOpen, onClose }: ContactProfileProps) => {
-  const { deleteContact, generateContactKey, updateContact, updateContactKey } =
-    useContacts();
+  const {
+    deleteContact,
+    generateContactKey,
+    updateContact,
+    updateContactKey,
+    unprotectedKeyIds,
+  } = useContacts();
+  const { isUsingDerivedKey } = useAuth();
   const {
     messages,
     clearHistory,
@@ -210,6 +217,14 @@ const ContactProfile = ({ contact, isOpen, onClose }: ContactProfileProps) => {
                 </div>
               </div>
             </div>
+
+            {isUsingDerivedKey && unprotectedKeyIds.includes(contact.id) && (
+              <div className="p-3 bg-destructive/10 rounded-md text-sm">
+                This contact&apos;s key was saved by an older version and is not protected by your
+                passkey. To fix this, generate a new key and have them scan it with &quot;Update Key
+                via QR Code&quot;.
+              </div>
+            )}
 
             <div className="space-y-2">
               <QRCodeActions

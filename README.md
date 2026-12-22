@@ -44,7 +44,7 @@ CCred Network utilizes passkeys for user authentication, offering a more secure 
 
 A key security enhancement used by CCred Network is the passkey's PRF (Pseudo-Random Function) extension. When available, this allows the application to derive a unique, stable encryption key directly from your passkey. This derived key is then used to encrypt the local database where your contact-specific encryption keys are stored.
 
-*   **Why is PRF important?** It means that even if someone gained access to your device's raw storage, they still couldn't decrypt your sensitive contact keys without authenticating via your passkey (and thus invoking the PRF). This significantly hardens the security of your encrypted communications. The key derived via PRF never leaves the authenticator (e.g., your phone's secure enclave or a hardware security key).
+*   **Why is PRF important?** It means that even if someone gained access to your device's raw storage, they still couldn't decrypt your sensitive contact keys without authenticating via your passkey (and thus invoking the PRF). This significantly hardens the security of your encrypted communications. The secret behind the PRF never leaves the authenticator (e.g., your phone's secure enclave or a hardware security key); the app only receives the derived key, which it keeps in memory while it is running and never stores.
 
 **PRF Support (as of May 2025 - based on general WebAuthn PRF adoption trends):**
 
@@ -71,12 +71,14 @@ When you register with CCred Network, the application will attempt to use the PR
 
 CCred Network employs multiple layers of security to protect your communications and locally stored data:
 
--   **Non-Extractable Contact Keys**: When you establish a secure connection with a contact (e.g., by scanning a QR code), a unique shared secret key is generated. This key is stored on your device as a non-extractable `CryptoKey` using the Web Crypto API. This means the key material itself cannot be exported or read out by JavaScript or browser extensions, providing strong protection against exfiltration attempts. All messages exchanged with that contact are end-to-end encrypted using this non-extractable key.
+-   **Non-Extractable Contact Keys**: When you establish a secure connection with a contact (e.g., by scanning a QR code), a unique shared secret key is generated. This key is stored encrypted on your device and is loaded as a non-extractable `CryptoKey` using the Web Crypto API, so once loaded it cannot be exported by JavaScript. This does not protect against malicious code that is running in the app when a key is created. All messages exchanged with that contact are end-to-end encrypted using this non-extractable key.
 
 -   **Layered Encryption with Passkey PRF**:
     -   The primary layer of message encryption uses the unique, non-extractable AES key established with each contact.
     -   If your device and browser support the Passkey PRF (Pseudo-Random Function) extension, an additional layer of security is applied to your *local data store*. The entire local database, which includes these contact-specific encryption keys and message metadata, is encrypted using a master key derived from your passkey via PRF.
-    -   This means that even if an attacker could somehow bypass the non-extractable nature of the contact keys (e.g., through a compromised browser environment with elevated privileges), they would still need to overcome the PRF-derived encryption of the database itself to access the stored keys. This provides robust defense-in-depth, ensuring that your sensitive communication keys are exceptionally well-protected.
+    -   This means that someone who copies your device's storage cannot read your contact keys or messages without your passkey.
+    -   Without PRF support, the key that encrypts the database is stored on the same device, so this protection does not apply.
+    -   Contact keys saved by versions before this was introduced are not encrypted, and cannot be converted. The app marks these contacts; generate a new key with each of them to protect it.
 
 -   **Ephemeral Key Sharing**:
     -   When you share a contact (by attaching a key) or share a file (by encrypting it), the key is treated as ephemeral.

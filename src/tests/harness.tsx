@@ -66,7 +66,7 @@ export const setupApp = async () => {
   const keyData = await exportKey(await generateAESKey());
   server.key = await importKey(keyData);
   server.requestId = await generateStableRequestId(false, keyData);
-  await db.set("keys", "c1", server.key);
+  await db.set("keys", "c1", keyData);
   await db.set(
     "contacts",
     "all",
@@ -118,7 +118,7 @@ export const settle = (ms = 100) => act(() => new Promise((r) => setTimeout(r, m
 /** Adds a second contact, Bob, to the group. Returns his key. */
 export const addBobToGroup = async () => {
   const bobKey = await generateAESKey();
-  await db.set("keys", "c2", bobKey);
+  await db.set("keys", "c2", await exportKey(bobKey));
   const [alice] = JSON.parse((await db.get("contacts", "all"))!);
   const bob = { ...alice, id: "c2", name: "Bob", getRequestId: "get-bob", putRequestId: "put-bob" };
   await db.set("contacts", "all", JSON.stringify([alice, bob]));
