@@ -371,6 +371,13 @@ Remember to replace `ccred.xyz` with your actual domain name and update paths to
 server {
   server_name ccred.xyz; # Replace with your domain
 
+  # The build puts the main Content-Security-Policy in index.html. This adds the part that only works
+  # as a header: other sites can't show the app in a frame. Note that a location with its own
+  # add_header lines does not inherit these.
+  add_header Content-Security-Policy "frame-ancestors 'none'" always;
+  add_header X-Content-Type-Options nosniff always;
+  add_header Referrer-Policy no-referrer always;
+
   # Serve static frontend files
   location /index.html {
     root /var/www/ccred; # Path to your frontend build output

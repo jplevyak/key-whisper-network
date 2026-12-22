@@ -25,3 +25,14 @@ dist-ssr
 *.sln
 *.sw?
 .aider*
+
+# Secrets: private keys, such as the VAPID keys in backend/
+*.pem
+*.key
+/backend/*.base64
+
+# Rust build output
+target/
+
+# Message database
+message_db/
