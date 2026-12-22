@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Json, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Json, State},
     http::{header, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -14,20 +14,32 @@ use fjall::{Config, PartitionCreateOptions, TransactionalKeyspace};
 use futures::future::select_all;
 use serde::{Deserialize, Serialize};
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::Notify;
 use tokio::time::{sleep, Duration, Instant};
 use tower_governor::{
-    governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor, GovernorLayer,
+    governor::GovernorConfigBuilder, key_extractor::KeyExtractor, GovernorError, GovernorLayer,
 };
 use tracing::{error, info, instrument, warn};
 use web_push::{
     ContentEncoding, IsahcWebPushClient, SubscriptionInfo, VapidSignatureBuilder, WebPushClient,
     WebPushError, WebPushMessageBuilder,
 };
+
+#[cfg(test)]
+mod tests;
+
+/// Channel IDs are unpadded base64url SHA-256 digests, which are always 43 characters.
+const MESSAGE_ID_LEN: usize = 43;
+/// Maximum size of any request body.
+const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Caps on a single get-messages response; the rest is returned once these are acknowledged.
+/// The count must stay low enough that acknowledging a full response fits in MAX_BODY_BYTES.
+const MAX_MESSAGES_PER_RESPONSE: usize = 200;
+const MAX_RESPONSE_MESSAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize, Debug)]
 struct PutMessageRequest {
@@ -108,6 +120,8 @@ pub enum AppError {
     Fjall(#[from] fjall::Error),
     #[error("JSON serialization/deserialization error: {0}")]
     SerdeJson(#[from] serde_json::Error),
+    #[error("Bad request: {0}")]
+    BadRequest(&'static str),
     #[error("Payload too large: {0}")]
     PayloadTooLarge(String),
     #[error("Web Push error: {0}")]
@@ -122,6 +136,7 @@ impl IntoResponse for AppError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal server error".to_string(),
             ),
+            AppError::BadRequest(details) => (StatusCode::BAD_REQUEST, details.to_string()),
             AppError::PayloadTooLarge(details) => (StatusCode::PAYLOAD_TOO_LARGE, details),
             // Handle the new WebPush variant
             AppError::WebPush(details) => (StatusCode::INTERNAL_SERVER_ERROR, details),
@@ -130,12 +145,94 @@ impl IntoResponse for AppError {
     }
 }
 
+/// Rejects anything that is not a full channel ID. IDs are used as database key prefixes, so
+/// accepting a shorter value would expose other channels.
+fn validate_message_id(id: &str) -> Result<(), AppError> {
+    let valid = id.len() == MESSAGE_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if valid {
+        Ok(())
+    } else {
+        Err(AppError::BadRequest("Invalid message_id"))
+    }
+}
+
+/// Returns the current time, strictly later than any previous result in this process.
+/// Clients acknowledge by (message_id, timestamp), so timestamps must be unique.
+fn next_timestamp() -> DateTime<Utc> {
+    static LAST_NANOS: Mutex<i64> = Mutex::new(0);
+    let mut last = LAST_NANOS.lock().unwrap_or_else(|e| e.into_inner());
+    *last = Utc::now().timestamp_nanos_opt().unwrap_or(0).max(*last + 1);
+    DateTime::from_timestamp_nanos(*last)
+}
+
+fn message_key(message_id: &str, time: i64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(message_id.len() + 8);
+    key.extend_from_slice(message_id.as_bytes());
+    key.extend_from_slice(&time.to_be_bytes());
+    key
+}
+
+/// Only known browser push services are allowed: the server sends requests to this
+/// client-supplied URL, so anything else would allow requests to internal hosts.
+fn is_allowed_push_endpoint(endpoint: &str) -> bool {
+    const HOSTS: [&str; 1] = ["fcm.googleapis.com"];
+    const HOST_SUFFIXES: [&str; 3] = [
+        ".push.services.mozilla.com",
+        ".push.apple.com",
+        ".notify.windows.com",
+    ];
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    // `port()` is None for the scheme's default port.
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    url.host_str().is_some_and(|host| {
+        HOSTS.contains(&host) || HOST_SUFFIXES.iter().any(|suffix| host.ends_with(suffix))
+    })
+}
+
+/// Rate-limits by client IP. X-Real-IP is trusted only from a local reverse proxy, which must
+/// overwrite it. X-Forwarded-For is ignored because clients control its first entry.
+#[derive(Debug, Clone, Copy)]
+struct ClientIpKeyExtractor;
+
+impl KeyExtractor for ClientIpKeyExtractor {
+    type Key = IpAddr;
+
+    fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, GovernorError> {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0.ip())
+            .ok_or(GovernorError::UnableToExtractKey)?;
+        if !peer.is_loopback() {
+            return Ok(peer);
+        }
+        Ok(req
+            .headers()
+            .get("x-real-ip")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(peer))
+    }
+}
+
 #[instrument(skip(state, payload))]
 async fn put_message_handler(
     State(state): State<SharedState>,
     Json(payload): Json<PutMessageRequest>,
 ) -> Result<StatusCode, AppError> {
-    let timestamp = Utc::now();
+    validate_message_id(&payload.message_id)?;
+    let timestamp = next_timestamp();
     let record = MessageRecord {
         message: payload.message,
         timestamp,
@@ -145,11 +242,11 @@ async fn put_message_handler(
         .keyspace
         .open_partition("messages", PartitionCreateOptions::default())?;
 
-    // Create the key by concatenating message_id bytes and timestamp bytes (big-endian)
     let message_id_clone = payload.message_id.clone();
-    let mut key_bytes = Vec::new();
-    key_bytes.extend_from_slice(payload.message_id.as_bytes());
-    key_bytes.extend_from_slice(&timestamp.timestamp_millis().to_be_bytes());
+    let key_bytes = message_key(
+        &payload.message_id,
+        timestamp.timestamp_nanos_opt().unwrap_or(0),
+    );
 
     messages_partition.insert(key_bytes, value_bytes)?;
 
@@ -195,6 +292,9 @@ async fn ack_messages_handler(
     if payload.acks.is_empty() {
         return Ok(StatusCode::OK);
     }
+    for ack in &payload.acks {
+        validate_message_id(&ack.message_id)?;
+    }
 
     let keyspace = state.keyspace.clone();
     let acks = payload.acks; // Move acks into the blocking task
@@ -209,13 +309,12 @@ async fn ack_messages_handler(
         let mut write_tx = keyspace.write_tx();
 
         for ack in acks {
-            // Reconstruct the key used in put_message_handler
-            let mut key_bytes = Vec::new();
-            key_bytes.extend_from_slice(ack.message_id.as_bytes());
-            key_bytes.extend_from_slice(&ack.timestamp.timestamp_millis().to_be_bytes());
-
-            // Remove the message by its reconstructed key
-            write_tx.remove(&messages_partition, key_bytes);
+            if let Some(nanos) = ack.timestamp.timestamp_nanos_opt() {
+                write_tx.remove(&messages_partition, message_key(&ack.message_id, nanos));
+            }
+            // Messages stored by older versions used millisecond keys.
+            let legacy_key = message_key(&ack.message_id, ack.timestamp.timestamp_millis());
+            write_tx.remove(&messages_partition, legacy_key);
             // Note: Tracing inside spawn_blocking might be less ideal, but okay for now.
             // Consider passing results back if detailed tracing per ack is needed outside.
             tracing::debug!(message_id = %ack.message_id, timestamp = %ack.timestamp, "Acknowledged and marked message for deletion in transaction");
@@ -245,21 +344,33 @@ async fn get_messages_handler(
     State(state): State<SharedState>,
     Json(payload): Json<GetMessagesRequest>,
 ) -> Result<Json<GetMessagesResponse>, AppError> {
+    if payload.message_ids.is_empty() {
+        return Err(AppError::BadRequest("message_ids must not be empty"));
+    }
+    for id in &payload.message_ids {
+        validate_message_id(id)?;
+    }
+
     let requested_timeout_ms = payload.timeout_ms.unwrap_or(300_000); // Default 5 minutes
     let deadline = Instant::now() + Duration::from_millis(requested_timeout_ms);
     let check_interval = Duration::from_millis(300_000); // Check DB every 5 minutes
 
     // Handle subscription saving asynchronously if provided
     if let Some(push_subscription) = payload.push_subscription {
-        // Clone necessary data for the async call
-        let state_clone = state.clone();
-        let message_ids_clone = payload.message_ids.clone();
-        save_subscription_handler(
-            axum::extract::State(state_clone),
-            message_ids_clone,
-            push_subscription,
-        )
-        .await?; // Await the result of the potentially blocking operation
+        if is_allowed_push_endpoint(&push_subscription.endpoint) {
+            // Clone necessary data for the async call
+            let state_clone = state.clone();
+            let message_ids_clone = payload.message_ids.clone();
+            save_subscription_handler(
+                axum::extract::State(state_clone),
+                message_ids_clone,
+                push_subscription,
+            )
+            .await?; // Await the result of the potentially blocking operation
+        } else {
+            // Still deliver messages: an unsupported push service must not break polling.
+            warn!("Ignoring push subscription with a disallowed endpoint");
+        }
     } else {
         // No subscription provided, ignore
     }
@@ -296,6 +407,7 @@ async fn get_messages_handler(
 
     loop {
         let mut found_messages_this_iteration = Vec::new();
+        let mut found_bytes = 0;
 
         {
             // Scope for transaction lifetime
@@ -305,7 +417,7 @@ async fn get_messages_handler(
             // Use a read transaction for scanning prefixes
             let read_tx = state.keyspace.read_tx();
 
-            for message_id_str in &payload.message_ids {
+            'channels: for message_id_str in &payload.message_ids {
                 let key_prefix = message_id_str.as_bytes();
 
                 // Scope for the iterator borrow using the read transaction
@@ -321,6 +433,7 @@ async fn get_messages_handler(
                                 // Deserialize the found record
                                 match serde_json::from_slice::<MessageRecord>(&value_bytes) {
                                     Ok(record) => {
+                                        found_bytes += record.message.len();
                                         // Store results temporarily for this iteration
                                         found_messages_this_iteration.push(FoundMessage {
                                             message_id: message_id_str.clone(),
@@ -328,6 +441,12 @@ async fn get_messages_handler(
                                             timestamp: record.timestamp,
                                         });
                                         // Deletion happens on ACK
+                                        if found_messages_this_iteration.len()
+                                            >= MAX_MESSAGES_PER_RESPONSE
+                                            || found_bytes >= MAX_RESPONSE_MESSAGE_BYTES
+                                        {
+                                            break 'channels;
+                                        }
                                     }
                                     Err(e) => {
                                         error!(
@@ -505,6 +624,12 @@ pub async fn send_notification(
         }
     };
 
+    // Also checked when saving, but older versions stored subscriptions unchecked.
+    if !is_allowed_push_endpoint(&subscription_info.endpoint) {
+        warn!("Not sending push notification to a disallowed endpoint");
+        return Ok(StatusCode::FORBIDDEN);
+    }
+
     let notification_payload = NotificationPayload {
         title: "New Message(s)".to_string(),
         body: format!("New message(s) at {}", chrono::Utc::now()),
@@ -661,60 +786,74 @@ async fn payload_too_large_response(req: Request<Body>, next: Next) -> Response 
     response
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const CUSTOM_JSON_PAYLOAD_LIMIT: usize = 3000;
-
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-
-    dotenv().ok();
-
-    let db_path = Path::new("./message_db");
+fn open_state(db_path: &Path) -> Result<SharedState, Box<dyn std::error::Error>> {
     std::fs::create_dir_all(db_path)?;
-
-    let app_state = Arc::new(AppState {
+    Ok(Arc::new(AppState {
         keyspace: Config::new(db_path).open_transactional()?,
         notifier_map: DashMap::new(),
-    });
+    }))
+}
 
+fn build_app(app_state: SharedState) -> Router {
     let governor_config = Arc::new(
         GovernorConfigBuilder::default()
-            .key_extractor(SmartIpKeyExtractor) // Use SmartIpKeyExtractor for X-Real-IP
+            .key_extractor(ClientIpKeyExtractor)
             .per_millisecond(10) // 10ms period = 100 requests per second
             .burst_size(100)
             .finish()
             .unwrap(),
     );
 
-    let governor_limiter = governor_config.limiter().clone();
+    // Weak, so the cleanup thread exits once the app has been dropped.
+    let weak_config = Arc::downgrade(&governor_config);
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(60));
-        tracing::info!("rate limiting storage size: {}", governor_limiter.len());
-        governor_limiter.retain_recent();
+        let Some(config) = weak_config.upgrade() else {
+            break;
+        };
+        tracing::info!("rate limiting storage size: {}", config.limiter().len());
+        config.limiter().retain_recent();
     });
 
-    let app = Router::new()
+    Router::new()
         .route("/api/put-message", post(put_message_handler))
         .route("/api/get-messages", post(get_messages_handler))
         .route("/api/ack-messages", post(ack_messages_handler))
-        .layer(DefaultBodyLimit::max(CUSTOM_JSON_PAYLOAD_LIMIT))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn(payload_too_large_response))
         .with_state(app_state)
         .layer(GovernorLayer {
             config: governor_config,
-        });
+        })
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    dotenv().ok();
+
+    let app = build_app(open_state(Path::new("./message_db"))?);
 
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "3000".to_string())
         .parse::<u16>()
         .unwrap_or(3000);
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    // Local only by default: the reverse proxy is the public entry point.
+    let addr = match std::env::var("LISTEN_ADDR") {
+        Ok(value) => value.parse::<SocketAddr>()?,
+        Err(_) => SocketAddr::from(([127, 0, 0, 1], port)),
+    };
     tracing::info!("Listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

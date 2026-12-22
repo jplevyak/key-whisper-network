@@ -347,8 +347,9 @@ export const deriveEncryptionKeyFromPrf = async (
   }
 }
 
-// Get a passkey
-export const getPasskey = async () => {
+// Get a passkey. By default only the registered one is accepted, because another passkey
+// for this site would derive a different key. Pass true to let the user choose any of them.
+export const getPasskey = async (allowAnyPasskey = false) => {
   try {
     // Get the credential ID from localStorage
     const credentialId = localStorage.getItem("passkey-credential-id");
@@ -391,11 +392,13 @@ export const getPasskey = async () => {
       publicKeyOptions = basePublicKeyOptions;
     }
 
-    if (shouldPreferPlatformAuthenticator() && credentialId) {
+    if (!allowAnyPasskey) {
       publicKeyOptions.allowCredentials!.push({
         type: "public-key",
         id: base64ToArrayBuffer(credentialId),
-        transports: ["internal"] as AuthenticatorTransport[],
+        ...(shouldPreferPlatformAuthenticator() && {
+          transports: ["internal"] as AuthenticatorTransport[],
+        }),
       });
     }
 

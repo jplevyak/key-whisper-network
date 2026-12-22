@@ -4,13 +4,16 @@ import React, {
   useState,
   useEffect,
   useCallback,
+  useLayoutEffect,
   useRef, // Import useRef
 } from "react";
+import { flushSync } from "react-dom";
 import { Contact, useContacts, ContactOrGroup, Group } from "./ContactsContext";
 import { encryptMessage, decryptMessage } from "@/utils/encryption";
 import { useToast } from "@/components/ui/use-toast";
 import {
   loadMessagesFromStorage,
+  mergeReceivedMessages,
   saveMessagesToStorage,
 } from "@/services/messageStorage";
 import { putMessage } from "@/services/apiService"; // Import the new service
@@ -123,6 +126,40 @@ export const MessagesProvider = ({
   const isSendingPendingRef = useRef(false); // Ref to track if sendPendingMessages is active
   // Fetching logic and refs moved to useMessagePolling hook
 
+  // True only once stored messages have loaded. Until then nothing may be saved or received,
+  // because saving would overwrite them.
+  const [isLoaded, setIsLoaded] = useState(false);
+  const messagesRef = useRef(messages);
+  const isLoadedRef = useRef(isLoaded);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  useLayoutEffect(() => {
+    messagesRef.current = messages;
+    isLoadedRef.current = isLoaded;
+  }, [messages, isLoaded]);
+
+  // Saves one at a time, so an older save can never finish after a newer one.
+  const queueSave = useCallback((snapshot: Record<string, Message[]>) => {
+    const save = saveQueueRef.current.then(() => saveMessagesToStorage(snapshot));
+    saveQueueRef.current = save.catch(() => {}); // A failure must not block later saves
+    return save;
+  }, []);
+
+  // Adds received messages and resolves once they are safely stored. Rejects if saving fails,
+  // in which case they must not be acknowledged. Returns whether any were new.
+  const receiveMessages = useCallback(
+    async (received: Message[]): Promise<boolean> => {
+      // After a logout the in-memory messages are empty, and saving them would erase the history.
+      if (!isLoadedRef.current) throw new Error("Messages are not loaded.");
+      const before = messagesRef.current;
+      flushSync(() => setMessages((prev) => mergeReceivedMessages(prev, received)));
+      const after = messagesRef.current;
+      await queueSave(after);
+      return after !== before;
+    },
+    [queueSave],
+  );
+
   // Load messages from IndexedDB on init
   useEffect(() => {
     if (!isAuthenticated || !isSecurityContextEstablished) {
@@ -130,15 +167,17 @@ export const MessagesProvider = ({
         console.info("MessagesContext: Load blocked, user not fully authenticated or security context not established.");
       }
       setMessages({}); // Clear messages if not fully ready
+      setIsLoaded(false);
       return;
     }
     console.log("MessagesContext: Loading messages as user is authenticated and security context is established.");
+    let cancelled = false;
     const loadMessages = async () => {
       try {
         const loadedMessages = await loadMessagesFromStorage();
-        if (loadedMessages) {
-          setMessages(loadedMessages);
-        }
+        if (cancelled) return;
+        setMessages(loadedMessages ?? {});
+        setIsLoaded(true);
       } catch (error) {
         console.error("Error loading messages:", error);
         toast({
@@ -150,6 +189,9 @@ export const MessagesProvider = ({
     };
 
     loadMessages();
+    return () => {
+      cancelled = true;
+    };
   }, [isAuthenticated, isSecurityContextEstablished, toast]);
 
   // Save messages to IndexedDB whenever they change
@@ -160,14 +202,18 @@ export const MessagesProvider = ({
       }
       return; // Don't save if not fully ready
     }
-    // No need to check length here, saveMessagesToStorage handles empty state
+    if (!isLoaded) return;
     console.log("MessagesContext: Saving messages as user is authenticated and security context is established.");
-    saveMessagesToStorage(messages).catch((error) => {
+    queueSave(messages).catch((error) => {
       console.error("Failed to save messages to storage:", error);
-      // Optionally show a toast here
+      toast({
+        title: "Save Error",
+        description: "Your messages could not be saved on this device.",
+        variant: "destructive",
+      });
     });
     sendPendingMessages();
-  }, [messages, isAuthenticated, isSecurityContextEstablished]);
+  }, [messages, isLoaded, isAuthenticated, isSecurityContextEstablished, queueSave, toast]);
 
   // useEffect to calculate and update pending message count whenever messages change
   useEffect(() => {
@@ -223,7 +269,8 @@ export const MessagesProvider = ({
   // Its effectiveness will depend on activeItem, which becomes null if not authenticated due to ContactsContext changes.
   // And on isAuthenticated & isSecurityContextEstablished for its internal fetch operations.
   useMessagePolling({
-    setMessages,
+    receiveMessages,
+    enabled: isLoaded,
     activeItemId: activeItem?.id,
   });
 

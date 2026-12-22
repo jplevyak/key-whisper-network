@@ -153,11 +153,38 @@ export class IndexedDBManager {
       const objectStore = transaction.objectStore(store);
       // For "keys", valueToStore is CryptoKey; for others, it's an encrypted string.
       // IndexedDB can store CryptoKey objects directly.
-      const request = objectStore.put({ id, value: valueToStore });
+      objectStore.put({ id, value: valueToStore });
 
-      request.onerror = () => reject(request.error);
-      request.onsuccess = () => resolve();
+      // Wait for the commit: a successful request can still be rolled back (e.g. quota exceeded).
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error);
     });
+  }
+
+  /** Writes values as they are, without encrypting them, in a single transaction. */
+  async putAllRaw(
+    items: { store: keyof DBSchema; id: string; value: CryptoKey | string }[],
+  ): Promise<void> {
+    await this.init();
+    if (!this.db) throw new Error("Database not initialized");
+
+    return new Promise((resolve, reject) => {
+      const transaction = this.db!.transaction(STORES, "readwrite");
+      for (const { store, id, value } of items) {
+        transaction.objectStore(store).put({ id, value });
+      }
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error);
+    });
+  }
+
+  /** Throws UnreadableDataError if any stored data cannot be decrypted with the current key. */
+  async verifyReadable(): Promise<void> {
+    for (const store of ["contacts", "groups", "messages"] as const) {
+      for (const { value } of await this.getAllItemsInStore(store)) {
+        await secureStorage.decrypt(value);
+      }
+    }
   }
 
   async get<T extends keyof DBSchema>(
@@ -210,16 +237,15 @@ export class IndexedDBManager {
         } else {
           // For other stores (contacts, messages, groups), value should be an encrypted string
           if (typeof storedRecordValue !== "string") {
-            console.error(`Corrupted data in store ${store} for id ${id}: expected encrypted string, got ${typeof storedRecordValue}.`);
-            resolve(null);
+            reject(new Error(`Corrupted data in store ${store} for id ${id}.`));
             return;
           }
           try {
             const decryptedValue = await secureStorage.decrypt(storedRecordValue);
             resolve(decryptedValue as any);
           } catch (error) {
-            console.error(`Error decrypting value from store ${store} for id ${id}:`, error);
-            resolve(null);
+            // Never report this as "no data": callers would then overwrite it.
+            reject(error);
           }
         }
       };

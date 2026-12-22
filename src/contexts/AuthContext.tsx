@@ -5,10 +5,14 @@ import {
   isPasskeySupported,
   isBiometricSupported,
   deriveEncryptionKeyFromPrf,
+  arrayBufferToBase64,
 } from "@/utils/encryption";
 import { useToast } from "@/components/ui/use-toast";
-import { secureStorage } from "@/utils/secureStorage"; // Import secureStorage
+import { secureStorage, UnreadableDataError } from "@/utils/secureStorage";
 import { db } from "@/utils/indexedDB"; // Import db
+
+// Why the last login failed: the passkey was not verified, or it does not unlock the stored data.
+type LoginProblem = "passkey" | "unreadable" | null;
 
 type AuthContextType = {
   isAuthenticated: boolean;
@@ -17,7 +21,8 @@ type AuthContextType = {
   hasPasskey: boolean;
   supportsBiometric: boolean;
   supportsPasskeys: boolean;
-  login: (username: string) => Promise<boolean>;
+  login: (username: string, allowAnyPasskey?: boolean) => Promise<boolean>;
+  loginProblem: LoginProblem;
   logout: () => void;
   registerPasskey: (username: string) => Promise<boolean>;
   derivedKey: CryptoKey | null; // Changed from getDerivedKey and string to CryptoKey
@@ -40,6 +45,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const [derivedKey, setDerivedKey] = useState<CryptoKey | null>(null); // Changed type
   const [isSecurityContextEstablished, setIsSecurityContextEstablished] = useState<boolean>(false); // New state
   const [isUsingDerivedKey, setIsUsingDerivedKey] = useState<boolean>(false); // New reactive state
+  const [loginProblem, setLoginProblem] = useState<LoginProblem>(null);
   const { toast } = useToast();
 
   useEffect(() => {
@@ -108,9 +114,6 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
           if (secureStorage.getIsUsingDerivedKey()) { // init() was no-op, derived key still active
             toast({ title: "Derived Key Active", description: "Passkey security remains active." });
             return true;
-          } else if (hasPasskey && !secureStorage.getStandardKeyWasRetrievedFromStorage()) {
-            toast({ title: "Security Alert", description: "Passkey security could not be applied. Data might be inaccessible if previously using passkey security.", variant: "destructive" });
-            return false; // Critical failure for passkey user if new standard key generated
           } else {
             toast({ title: "Standard Security Active", description: "Using standard database protection." });
             return true;
@@ -123,9 +126,6 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         if (secureStorage.getIsUsingDerivedKey()) { // init() was no-op, derived key still active
           toast({ title: "Derived Key Active", description: "Passkey security remains active." });
           return true;
-        } else if (hasPasskey && !secureStorage.getStandardKeyWasRetrievedFromStorage()) {
-          toast({ title: "Security Alert", description: "Passkey security could not be applied. Data might be inaccessible if previously using passkey security.", variant: "destructive" });
-          return false; // Critical failure for passkey user if new standard key generated
         } else {
           toast({ title: "Standard Security Active", description: "Using standard database protection." });
           return true;
@@ -138,6 +138,10 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       return true;
     } catch (error) {
       console.error("Critical error during setPrfStorageKeyIfAvailable:", error);
+      if (error instanceof UnreadableDataError) {
+        reportUnreadableData();
+        return false;
+      }
       toast({
         title: "Security Setup Failed",
         description: "A critical error occurred while setting up secure storage.",
@@ -147,19 +151,48 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     }
   };
 
-  const login = async (usernameInput: string) => {
+  const reportUnreadableData = () => {
+    setLoginProblem("unreadable");
+    toast({
+      title: "Could Not Unlock Your Data",
+      description: "This passkey does not match your stored data. Nothing was changed.",
+      variant: "destructive",
+    });
+  };
+
+  // Checks that the key opens the existing data, so a wrong key never gets as far as saving.
+  const verifyStoredData = async (): Promise<boolean> => {
+    try {
+      await db.verifyReadable();
+      return true;
+    } catch (error) {
+      if (!(error instanceof UnreadableDataError)) throw error;
+      reportUnreadableData();
+      return false;
+    }
+  };
+
+  const login = async (usernameInput: string, allowAnyPasskey = false) => {
     setIsLoading(true);
+    setLoginProblem(null);
     let loginSuccessful = false; // Initialize
     try {
       if (hasPasskey) {
-        const credential = await getPasskey();
+        const credential = await getPasskey(allowAnyPasskey);
         if (credential) {
-          const securitySetupSuccess = await setPrfStorageKeyIfAvailable(credential);
+          const securitySetupSuccess =
+            (await setPrfStorageKeyIfAvailable(credential)) &&
+            (await verifyStoredData());
           if (securitySetupSuccess) {
             setIsSecurityContextEstablished(true); // SecureStorage is now ready
             setIsAuthenticated(true);
             setUsername(usernameInput);
             localStorage.setItem("username", usernameInput);
+            // Remember the passkey that worked, which may not be the registered one.
+            localStorage.setItem(
+              "passkey-credential-id",
+              arrayBufferToBase64((credential as PublicKeyCredential).rawId),
+            );
             loginSuccessful = true;
           } else {
             // Error toast already shown by setPrfStorageKeyIfAvailable for critical failures
@@ -169,6 +202,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
             // loginSuccessful remains false
           }
         } else { // if (!credential)
+          setLoginProblem("passkey");
           toast({
             title: "Authentication Failed",
             description: "Could not verify your passkey",
@@ -196,6 +230,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       });
       // loginSuccessful remains false
     }
+    if (!loginSuccessful) secureStorage.clearKey(); // Don't reuse an unverified key next time
     setIsLoading(false); // Consolidated
     return loginSuccessful;
   };
@@ -382,6 +417,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       setUsername(null);
       setHasPasskey(false);
       setDerivedKey(null);
+      setLoginProblem(null);
       setIsSecurityContextEstablished(false); // Reset security context flag
 
       toast({
@@ -416,6 +452,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         supportsBiometric,
         supportsPasskeys,
         login,
+        loginProblem,
         logout,
         registerPasskey,
         derivedKey, // Changed from getDerivedKey

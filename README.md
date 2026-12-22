@@ -120,7 +120,9 @@ The backend exposes a simple HTTP API for message handling:
 
 ### API Endpoints
 
-All API endpoints are POST requests.
+All API endpoints are POST requests. Request bodies are limited to 64 KiB.
+
+Every `message_id` must be a full channel hash: 43 characters of unpadded base64url. Anything else is rejected with `400 Bad Request`.
 
 #### 1. `/api/put-message`
 
@@ -160,7 +162,9 @@ This endpoint allows clients to retrieve encrypted messages for one or more chan
     ```
 *   **Functionality**:
     *   If `push_subscription` is provided, the backend associates this subscription with all `message_ids` in the request. When new messages arrive for these channels (via `/api/put-message`), the backend will attempt to send a push notification to the registered `endpoint`.
+    *   Only HTTPS endpoints of known browser push services (Google, Mozilla, Apple, Microsoft) are accepted. Other subscriptions are ignored.
     *   The backend checks for any stored messages matching the provided `message_ids`.
+    *   A response holds at most 200 messages (or about 1 MiB). Acknowledge them and poll again to get the rest.
     *   **If messages are found**: They are returned immediately.
     *   **If no messages are found**: The request enters a long polling state. The server holds the connection open until:
         *   A new message arrives for one of the `message_ids`.
@@ -280,8 +284,8 @@ TimeoutStopSec=10s
 Environment="RUST_LOG=info"
 # Example: If you make the DB path configurable via env var:
 # Environment="DATABASE_PATH=/opt/simple-message-backend/message_db"
-# Example: If you make the listen address/port configurable:
-# Environment="LISTEN_ADDR=0.0.0.0:3000"
+# Optional: listen address (default 127.0.0.1 with PORT, for use behind a local reverse proxy):
+# Environment="LISTEN_ADDR=127.0.0.1:3000"
 
 # --- Security Hardening (Recommended) ---
 # Prevent the service from writing to /usr, /boot, /etc.
@@ -382,10 +386,10 @@ server {
   # Proxy API requests to the backend service
   location /api/ {
     proxy_pass http://localhost:3000; # Assuming backend runs on port 3000
-    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Real-IP $remote_addr; # Required: the backend rate-limits by this address
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-For $remote_addr; # Overwrite, never append client-supplied values
 
     # For SSE or Long Poll (used by /api/get-messages)
     proxy_read_timeout 600s;

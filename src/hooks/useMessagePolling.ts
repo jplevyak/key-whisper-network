@@ -19,7 +19,9 @@ interface GetMessagesApiResponse {
 }
 
 interface UseMessagePollingOptions {
-  setMessages: React.Dispatch<React.SetStateAction<Record<string, Message[]>>>;
+  // Stores messages durably. Resolves to whether any were new, and rejects if saving failed.
+  receiveMessages: (messages: Message[]) => Promise<boolean>;
+  enabled: boolean; // False until stored messages have loaded
   activeItemId?: string | null; // ID of the currently active contact or group in ChatInterface
   initialFetchDelay?: number;
   longPollTimeoutMs?: number; // Timeout for a single long poll request
@@ -29,7 +31,8 @@ interface UseMessagePollingOptions {
 const MIN_POLL_INTERVAL_MS = 30000; // Default minimum interval of 30 seconds
 
 export const useMessagePolling = ({
-  setMessages,
+  receiveMessages,
+  enabled,
   activeItemId = null, // Default to null if not provided
   initialFetchDelay = 500, // Delay before the *first* poll starts
   longPollTimeoutMs = 300000, // Timeout for a single long poll request (5 minutes)
@@ -209,47 +212,10 @@ export const useMessagePolling = ({
             });
           }
 
-          // Now update the state synchronously
+          // The server deletes messages once acknowledged, so store them first.
+          // If this throws, nothing is acknowledged and the server will send them again.
           if (newlyReceivedMessages.length > 0) {
-            setMessages((prevMessages) => {
-              const updatedMessages = { ...prevMessages };
-              let changed = false;
-
-              for (const newMessage of newlyReceivedMessages) {
-                const targetId = newMessage.groupId || newMessage.contactId;
-                console.log(
-                  `Adding message for contact/group ID: ${targetId}`,
-                  newMessage,
-                );
-                const contactMessages = updatedMessages[targetId] || [];
-                // Check for duplicates based on content and timestamp before adding
-                const exists = contactMessages.some(
-                  (m) =>
-                    m.content === newMessage.content &&
-                    m.timestamp === newMessage.timestamp,
-                );
-
-                if (!exists) {
-                  updatedMessages[targetId] = [
-                    ...contactMessages,
-                    newMessage,
-                  ].sort(
-                    (a, b) =>
-                      new Date(a.timestamp).getTime() -
-                      new Date(b.timestamp).getTime(),
-                  );
-                  changed = true;
-                  newMessagesAdded = true; // Track if any messages were actually added
-                } else {
-                  console.log(
-                    `Duplicate message detected for contact ${targetId}:`,
-                    newMessage,
-                  );
-                }
-              }
-              // Only return a new object if changes were actually made
-              return changed ? updatedMessages : prevMessages;
-            });
+            newMessagesAdded = await receiveMessages(newlyReceivedMessages);
           }
 
           // --- Send Acknowledgment ---
@@ -309,7 +275,7 @@ export const useMessagePolling = ({
       listItems,
       getContactKey,
       getGetRequestId, // Added dependency
-      setMessages,
+      receiveMessages,
       toast,
       longPollTimeoutMs,
       activeItemId,
@@ -320,8 +286,8 @@ export const useMessagePolling = ({
     isMountedRef.current = true;
 
     // --- Prevent polling if not authenticated ---
-    if (!isAuthenticated) {
-      console.log("User not authenticated, skipping message polling setup.");
+    if (!isAuthenticated || !enabled) {
+      console.log("Not authenticated or messages not loaded, skipping message polling setup.");
       // Ensure cleanup runs if the component unmounts while waiting for auth
       return () => {
         isMountedRef.current = false;
@@ -437,6 +403,7 @@ export const useMessagePolling = ({
     fetchMessagesFromServer,
     initialFetchDelay,
     isAuthenticated,
+    enabled,
     minPollIntervalMs,
   ]);
 

@@ -91,7 +91,11 @@ export const ContactsProvider = ({
     new Map(),
   );
   const { toast } = useToast();
+  const [isDbOpen, setIsDbOpen] = useState(false);
+  // True only once stored contacts and groups have loaded. Until then nothing may be saved,
+  // because that would overwrite them.
   const [isDbInitialized, setIsDbInitialized] = useState(false);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const { isAuthenticated, isSecurityContextEstablished } = useAuth(); // Get auth and security status
 
   // Initialize DB
@@ -102,7 +106,7 @@ export const ContactsProvider = ({
         try {
           console.log("ContactsContext: Auth and security context established, initializing main DB...");
           await db.init(); // Call init on the imported db instance
-          setIsDbInitialized(true);
+          setIsDbOpen(true);
           console.log("ContactsContext: Main DB initialized successfully.");
         } catch (error) {
           console.error("ContactsContext: Failed to initialize main database:", error);
@@ -112,10 +116,10 @@ export const ContactsProvider = ({
               "Could not initialize local database. Some features may not work.",
             variant: "destructive",
           });
-          // setIsDbInitialized remains false
+          // isDbOpen remains false
         }
       } else {
-        setIsDbInitialized(false); // Ensure DB is not marked as initialized if conditions not met
+        setIsDbOpen(false);
         console.info("ContactsContext: Main DB initialization deferred (auth or security context not ready).");
       }
     };
@@ -124,7 +128,8 @@ export const ContactsProvider = ({
 
   // Load contacts and groups from IndexedDB on init
   useEffect(() => {
-    if (!isDbInitialized || !isAuthenticated || !isSecurityContextEstablished) {
+    if (!isDbOpen || !isAuthenticated || !isSecurityContextEstablished) {
+      setIsDbInitialized(false);
       if (!isAuthenticated || !isSecurityContextEstablished) {
         console.info("ContactsContext: Load blocked, user not fully authenticated or security context not established.");
         setListItems([]); // Clear data if not fully ready
@@ -132,6 +137,7 @@ export const ContactsProvider = ({
       return;
     }
     console.log("ContactsContext: Loading list items as user is authenticated and security context is established.");
+    let cancelled = false;
     const loadListItems = async () => {
       try {
         const storedContactsData = await db.get("contacts", "all");
@@ -144,7 +150,9 @@ export const ContactsProvider = ({
           ? JSON.parse(storedGroupsData)
           : [];
 
+        if (cancelled) return;
         setListItems([...loadedContacts, ...loadedGroups]);
+        setIsDbInitialized(true);
       } catch (error) {
         console.error("Error loading list items:", error);
         toast({
@@ -157,7 +165,10 @@ export const ContactsProvider = ({
     };
 
     loadListItems();
-  }, [isDbInitialized, isAuthenticated, isSecurityContextEstablished, toast]);
+    return () => {
+      cancelled = true;
+    };
+  }, [isDbOpen, isAuthenticated, isSecurityContextEstablished, toast]);
 
   // Save contacts and groups to IndexedDB whenever listItems change
   useEffect(() => {
@@ -217,7 +228,8 @@ export const ContactsProvider = ({
       }
     };
     // The saveListItems function itself handles the logic for empty or populated arrays.
-    saveListItems();
+    // One at a time, so an older save can never finish after a newer one.
+    saveQueueRef.current = saveQueueRef.current.then(saveListItems);
   }, [listItems, isDbInitialized, isAuthenticated, isSecurityContextEstablished, toast]);
 
   // Generate a new AES-256 key for a new contact (remains contact-specific)

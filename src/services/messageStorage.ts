@@ -1,37 +1,42 @@
 import { db } from "@/utils/indexedDB";
-import { Message } from "@/contexts/MessagesContext"; // Assuming Message type is exported or moved
+import { Message } from "@/contexts/MessagesContext";
 
-// Mock encryption for the local storage (in a real app, this would use the passkey-protected key)
-const mockEncryptForStorage = (data: string): string => {
-  // This is a placeholder. In a real app, encrypt with the passkey-protected key
-  return btoa(data);
-};
+type MessagesByItem = Record<string, Message[]>;
 
-const mockDecryptFromStorage = (encryptedData: string): string => {
-  // This is a placeholder. In a real app, decrypt with the passkey-protected key
-  return atob(encryptedData);
-};
+// db encrypts and decrypts the stored value, so this only handles serialization.
 
-export const loadMessagesFromStorage = async (): Promise<Record<
-  string,
-  Message[]
-> | null> => {
-  const storedMessages = await db.get("messages", "all");
-  if (storedMessages) {
-    const decryptedData = mockDecryptFromStorage(storedMessages);
-    return JSON.parse(decryptedData) as Record<string, Message[]>;
-  }
-  return null;
+export const loadMessagesFromStorage = async (): Promise<MessagesByItem | null> => {
+  const stored = await db.get("messages", "all");
+  if (!stored) return null;
+  // Older versions stored base64-encoded JSON, which never starts with "{".
+  return JSON.parse(stored.startsWith("{") ? stored : atob(stored));
 };
 
 export const saveMessagesToStorage = async (
-  messages: Record<string, Message[]>,
+  messages: MessagesByItem,
 ): Promise<void> => {
-  if (Object.keys(messages).length === 0) {
-    // Avoid saving empty state, maybe delete the entry?
-    // await db.delete('messages', 'all');
-    return;
+  await db.set("messages", "all", JSON.stringify(messages));
+};
+
+/** Adds received messages, skipping ones already present. Returns prev if nothing changed. */
+export const mergeReceivedMessages = (
+  prev: MessagesByItem,
+  received: Message[],
+): MessagesByItem => {
+  let result = prev;
+  for (const message of received) {
+    const itemId = message.groupId || message.contactId;
+    const existing = result[itemId] || [];
+    const isDuplicate = existing.some(
+      (m) => m.content === message.content && m.timestamp === message.timestamp,
+    );
+    if (isDuplicate) continue;
+    result = {
+      ...result,
+      [itemId]: [...existing, message].sort(
+        (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
+      ),
+    };
   }
-  const encryptedData = mockEncryptForStorage(JSON.stringify(messages));
-  await db.set("messages", "all", encryptedData);
+  return result;
 };

@@ -36,8 +36,8 @@ TimeoutStopSec=10s
 Environment="RUST_LOG=info"
 # Example: If you make the DB path configurable via env var:
 # Environment="DATABASE_PATH=/opt/simple-message-backend/message_db"
-# Example: If you make the listen address/port configurable:
-# Environment="LISTEN_ADDR=0.0.0.0:3000"
+# Optional: listen address (default 127.0.0.1 with PORT, for use behind a local reverse proxy):
+# Environment="LISTEN_ADDR=127.0.0.1:3000"
 
 # --- Security Hardening (Recommended) ---
 # Prevent the service from writing to /usr, /boot, /etc.
