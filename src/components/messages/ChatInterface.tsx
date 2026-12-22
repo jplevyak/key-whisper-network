@@ -58,7 +58,9 @@ const ChatInterface = () => {
     getContactKey,
     updateContact,
     activeItem,
-    setActiveItem
+    setActiveItem,
+    listItems,
+    updateGroup,
   } = useContacts();
   const {
     messages,
@@ -79,6 +81,12 @@ const ChatInterface = () => {
   const [isAddGroupModalOpen, setIsAddGroupModalOpen] = useState(false);
   const [initialGroupDataForModal, setInitialGroupDataForModal] =
     useState<InitialGroupData | null>(null);
+  // An existing group, and a sender who is not yet in it
+  const [addToGroupRequest, setAddToGroupRequest] = useState<{
+    group: Group;
+    contactId: string;
+    contactName: string;
+  } | null>(null);
   const [attachedContactKey, setAttachedContactKey] = useState<string | null>(null);
   const [pendingAttachmentKey, setPendingAttachmentKey] = useState<string | null>(null);
   const [isAddContactModalOpen, setIsAddContactModalOpen] = useState(false);
@@ -236,8 +244,27 @@ const ChatInterface = () => {
     contactId: string,
     groupId: string,
   ) => {
+    const group = listItems.find(
+      (item): item is Group => item.itemType === "group" && item.id === groupId,
+    );
+    if (group) {
+      const contactName = listItems.find((item) => item.id === contactId)?.name ?? "this contact";
+      setAddToGroupRequest({ group, contactId, contactName });
+      return;
+    }
     setInitialGroupDataForModal({ groupName, contactId, groupId });
     setIsAddGroupModalOpen(true);
+  };
+
+  const handleAddToGroup = async () => {
+    if (!addToGroupRequest) return;
+    const { group, contactId } = addToGroupRequest;
+    const memberIds = [...new Set([...group.memberIds, contactId])];
+    if (await updateGroup(group.id, { memberIds })) {
+      await moveContextualMessagesToGroup(contactId, group);
+      setActiveItem({ ...group, memberIds });
+    }
+    setAddToGroupRequest(null);
   };
 
   // If no active item, show empty state
@@ -466,6 +493,26 @@ const ChatInterface = () => {
           <AlertDialogFooter>
             <AlertDialogCancel onClick={() => setPendingShare(null)}>Cancel</AlertDialogCancel>
             <AlertDialogAction onClick={handleConfirmShare}>Download & Send Key</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog
+        open={!!addToGroupRequest}
+        onOpenChange={(open) => !open && setAddToGroupRequest(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Add {addToGroupRequest?.contactName} to {addToGroupRequest?.group.name}?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              They sent a message to this group but are not in your copy of it. If you add them,
+              their messages will appear in the group and they will receive what you send to it.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={handleAddToGroup}>Add to Group</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

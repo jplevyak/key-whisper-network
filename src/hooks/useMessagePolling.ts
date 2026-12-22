@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useAuth } from "@/contexts/AuthContext"; // Import useAuth
-import { useContacts } from "@/contexts/ContactsContext";
+import { Group, useContacts } from "@/contexts/ContactsContext";
 import { useToast } from "@/components/ui/use-toast";
 import { decryptMessage } from "@/utils/encryption"; // generateStableRequestId no longer needed here
 import { getStoredPushSubscription } from "@/utils/notifications"; // Import notification util
@@ -190,17 +190,17 @@ export const useMessagePolling = ({
 
             if (groupId) {
               const group = listItems.find(
-                (item) => item.itemType === "group" && item.id === groupId,
+                (item): item is Group => item.itemType === "group" && item.id === groupId,
               );
 
-              if (group) {
-                // Scenario 1: Group exists, and we know the original sender within that group.
-                // Message goes into the group's chat.
+              // The sender chooses the group ID, so only accept it from members of the group.
+              if (group?.memberIds.includes(contactId)) {
                 messageForStorage.groupId = group.id;
+                messageForStorage.originalSenderId = contactId;
               } else {
-                // Scenario 2: Group does not exist (or serverSenderInGroupId missing), message is from directSenderContactId but with a group context name.
-                // Message goes into the direct sender's chat.
-                messageForStorage.groupContextName = groupName;
+                // Unknown group, or the sender is not in our copy of it. The message goes into the
+                // sender's own chat, labelled with the group, which can be created or joined there.
+                messageForStorage.groupContextName = group?.name ?? groupName;
                 messageForStorage.groupContextId = groupId;
               }
             }

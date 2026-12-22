@@ -61,10 +61,12 @@ const MessageBubble = ({
       setDecrypting(false);
 
       // Access original message prop for sender info, not the decrypted content object
-      if (!message.sent && message.groupId && message.originalSenderId) {
+      if (!message.sent && message.groupId) {
+        // Older versions did not set originalSenderId.
+        const senderId = message.originalSenderId ?? message.contactId;
         const sender = listItems.find(
           (item) =>
-            item.id === message.originalSenderId && item.itemType === "contact",
+            item.id === senderId && item.itemType === "contact",
         ) as Contact | undefined;
         setSenderDisplayName(sender?.name || "Unknown Sender");
       } else {

@@ -33,6 +33,7 @@ CCred Network is a secure, end-to-end encrypted messaging application. It provid
 -   Groups in CCred are tags you create to easily send the same message to multiple existing contacts at once.
 -   When you send a message "via" a group name to a contact, they receive the message with that group name attached.
 -   The recipient can then choose to create their own local group with that name. They can associate messages tagged with this group name to their local group.
+-   If someone who isn't in your copy of a group sends a message to it, the message appears in your chat with them instead, labelled with the group name. Tap the label to add them to the group.
 -   It's up to each recipient to decide which of their own contacts (if any) to add to their version of the group. Group memberships are not automatically synchronized between users.
 
 ### Creating a Passkey

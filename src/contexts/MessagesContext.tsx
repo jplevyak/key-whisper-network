@@ -64,6 +64,10 @@ export interface Message {
   usesLocalKey?: boolean; // Encrypted with this device's own key (see getLocalKey)
 }
 
+/** The contact who sent a received message. Older versions did not set originalSenderId. */
+const getSenderId = (message: Message): string =>
+  message.originalSenderId ?? message.contactId;
+
 interface MessagesContextType {
   messages: Record<string, Message[]>; // Keyed by itemId (contactId or groupId)
   sendMessage: (
@@ -473,7 +477,7 @@ export const MessagesProvider = ({
 
       const key = message.usesLocalKey
         ? await getLocalKey()
-        : await getContactKey(message.originalSenderId ?? message.contactId);
+        : await getContactKey(getSenderId(message));
 
       if (!key) {
         return null;
@@ -535,7 +539,7 @@ export const MessagesProvider = ({
     const usesLocalKey = message.sent && !!message.groupId;
     const key = usesLocalKey
       ? await getLocalKey()
-      : await getContactKey(message.originalSenderId ?? message.contactId);
+      : await getContactKey(getSenderId(message));
     if (!key) return null;
     return {
       content: await _encryptMessageContent(content, key),
@@ -955,7 +959,7 @@ export const MessagesProvider = ({
               (msg) => {
                 // Keep message if it's not from the specified senderContactId
                 // This primarily targets received messages in a group.
-                return !(!msg.sent && msg.originalSenderId === senderContactId);
+                return !(!msg.sent && getSenderId(msg) === senderContactId);
               },
             );
 
@@ -1049,7 +1053,7 @@ export const MessagesProvider = ({
           const reEncryptedGroupMessages: Message[] = [];
           for (const msg of groupMessages) {
             // Only re-encrypt messages sent BY this contact within the group
-            if (!msg.sent && (msg.originalSenderId ?? msg.contactId) === contactId) {
+            if (!msg.sent && getSenderId(msg) === contactId) {
               const decrypted = await _decryptMessageContent(
                 msg.content,
                 oldKey,
