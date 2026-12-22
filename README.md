@@ -80,6 +80,11 @@ CCred Network employs multiple layers of security to protect your communications
     -   Without PRF support, the key that encrypts the database is stored on the same device, so this protection does not apply.
     -   Contact keys saved by versions before this was introduced are not encrypted, and cannot be converted. The app marks these contacts; generate a new key with each of them to protect it.
 
+-   **Replay Protection**: Each message carries, inside its encrypted content, the channel it was sent to (`to`) and an ID (`id`).
+    -   The app discards messages it has already received, and its own messages if the server returns them. This also holds after you delete the conversation.
+    -   Older versions don't send these fields. Their messages are still accepted, but once a contact has sent a message with them, any without them are shown with a warning.
+    -   The server can still delay or withhold messages, and it supplies the times shown for received messages.
+
 -   **Ephemeral Key Sharing**:
     -   When you share a contact (by attaching a key) or share a file (by encrypting it), the key is treated as ephemeral.
     -   **Time-to-Live**: Keys expire automatically 24 hours after being sent.

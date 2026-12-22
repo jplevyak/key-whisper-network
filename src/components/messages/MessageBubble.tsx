@@ -219,6 +219,12 @@ const MessageBubble = ({
           </div>
         )}
 
+        {message.unverified && (
+          <div className="text-xs mb-1 text-destructive">
+            This may be an old message that was sent again. Check with the sender if it matters.
+          </div>
+        )}
+
         <div className="whitespace-pre-wrap break-words">
           {decrypting ? (
             <div className="animate-pulse text-sm">Decrypting message...</div>

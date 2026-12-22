@@ -7,6 +7,7 @@ import {
   importRawKey,
 } from "@/utils/encryption";
 import { secureStorage } from "@/utils/secureStorage";
+import { forgetSeen } from "@/services/replayProtection";
 import { useToast } from "@/components/ui/use-toast";
 import { db } from "@/utils/indexedDB";
 import { useAuth } from "./AuthContext";
@@ -451,6 +452,9 @@ export const ContactsProvider = ({
         setContactKeys(newContactKeys);
         // Asynchronously delete the key from DB, don't block UI updates
         setUnprotectedKeyIds((prev) => prev.filter((id) => id !== contact.id));
+        forgetSeen(contact.id).catch((error) => {
+          console.error("Error deleting received-message records:", error);
+        });
         db.delete("keys", contact.id).catch((error) => { // Use contact.id
           console.error("Error deleting contact key from DB:", error);
         });
@@ -551,6 +555,7 @@ export const ContactsProvider = ({
       newNonExtractableCryptoKey = await importKey(newKeyData);
 
       await db.set("keys", contact.id, newKeyData); // Encrypts it
+      await forgetSeen(contact.id);
       setUnprotectedKeyIds((prev) => prev.filter((id) => id !== contact.id));
 
       // Update the key in memory cache with the non-extractable version

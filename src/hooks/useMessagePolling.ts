@@ -4,6 +4,13 @@ import { Group, useContacts } from "@/contexts/ContactsContext";
 import { useToast } from "@/components/ui/use-toast";
 import { decryptMessage } from "@/utils/encryption"; // generateStableRequestId no longer needed here
 import { getStoredPushSubscription } from "@/utils/notifications"; // Import notification util
+import {
+  canonicalCiphertext,
+  fingerprint,
+  loadSeen,
+  recordSeen,
+  type SeenMessages,
+} from "@/services/replayProtection";
 import { Message } from "@/contexts/MessagesContext"; // Import only Message type if needed
 
 // Type for the response from /api/get-messages
@@ -21,6 +28,7 @@ interface GetMessagesApiResponse {
 interface UseMessagePollingOptions {
   // Stores messages durably. Resolves to whether any were new, and rejects if saving failed.
   receiveMessages: (messages: Message[]) => Promise<boolean>;
+  getMessages: () => Record<string, Message[]>; // The latest stored messages
   enabled: boolean; // False until stored messages have loaded
   activeItemId?: string | null; // ID of the currently active contact or group in ChatInterface
   initialFetchDelay?: number;
@@ -32,6 +40,7 @@ const MIN_POLL_INTERVAL_MS = 30000; // Default minimum interval of 30 seconds
 
 export const useMessagePolling = ({
   receiveMessages,
+  getMessages,
   enabled,
   activeItemId = null, // Default to null if not provided
   initialFetchDelay = 500, // Delay before the *first* poll starts
@@ -134,6 +143,10 @@ export const useMessagePolling = ({
           const newlyReceivedMessages: Message[] = [];
           const messagesToAck: { message_id: string; timestamp: string }[] = [];
 
+          // What was received before, and what this batch adds to it, by contact ID
+          const seenBefore = new Map<string, Set<string>>();
+          const newlySeen = new Map<string, SeenMessages>();
+
           // Process messages asynchronously first
           for (const receivedMsg of data.results) {
             const contactId = requestIdToContactIdMap.get(
@@ -171,10 +184,16 @@ export const useMessagePolling = ({
             let groupId: string | undefined = undefined;
             let hasAttachedKey = false;
             let hasFileKey: boolean | undefined = undefined;
+            let isDecrypted = false;
+            let sentTo: unknown;
+            let sentId: unknown;
             try {
               const msg = JSON.parse(
                 await decryptMessage(receivedMsg.message, keyForDecryption),
               );
+              isDecrypted = true;
+              sentTo = msg.to;
+              sentId = msg.id;
               groupName = msg.group;
               groupId = msg.groupId;
               hasFileKey = !!msg.fileTransfer?.key;
@@ -186,6 +205,45 @@ export const useMessagePolling = ({
                 `Failed to decrypt message for contactId ${contactId} (will store anyway):`,
                 decryptError,
               );
+            }
+
+            // --- Reject messages that are not new (see replayProtection) ---
+            const ack = { message_id: receivedMsg.message_id, timestamp: receivedMsg.timestamp };
+            if (!seenBefore.has(contactId)) {
+              const { fingerprints, usesMarks } = await loadSeen(contactId);
+              seenBefore.set(contactId, new Set(fingerprints));
+              newlySeen.set(contactId, { fingerprints: [], usesMarks });
+            }
+            const seen = seenBefore.get(contactId)!;
+            const added = newlySeen.get(contactId)!;
+
+            const isMarked = typeof sentTo === "string" && typeof sentId === "string";
+            const ciphertext = canonicalCiphertext(receivedMsg.message);
+            const messageFingerprint = await fingerprint(
+              isMarked ? `id:${sentId}` : `ciphertext:${ciphertext}`,
+            );
+            const isForOtherChannel = isMarked && sentTo !== receivedMsg.message_id;
+            // Also covers unmarked messages from before we kept fingerprints. One with the same
+            // timestamp is a redelivery that may not have been saved yet, so it must go through.
+            const isInHistory = () =>
+              Object.values(getMessages()).some((list) =>
+                list.some(
+                  (m) =>
+                    m.content === ciphertext &&
+                    (m.sent || m.timestamp !== receivedMsg.timestamp),
+                ),
+              );
+            if (isForOtherChannel || seen.has(messageFingerprint) || (!isMarked && isInHistory())) {
+              console.warn(`Discarding a repeated or returned message for contact ${contactId}.`);
+              messagesToAck.push(ack);
+              continue;
+            }
+            seen.add(messageFingerprint);
+            added.fingerprints.push(messageFingerprint);
+            if (isMarked) {
+              added.usesMarks = true;
+            } else if (isDecrypted && added.usesMarks) {
+              messageForStorage.unverified = true;
             }
 
             if (groupId) {
@@ -209,16 +267,17 @@ export const useMessagePolling = ({
             messageForStorage.hasFileKey = hasFileKey;
 
             newlyReceivedMessages.push(messageForStorage as Message);
-            messagesToAck.push({
-              message_id: receivedMsg.message_id,
-              timestamp: receivedMsg.timestamp,
-            });
+            messagesToAck.push(ack);
           }
 
           // The server deletes messages once acknowledged, so store them first.
           // If this throws, nothing is acknowledged and the server will send them again.
           if (newlyReceivedMessages.length > 0) {
             newMessagesAdded = await receiveMessages(newlyReceivedMessages);
+          }
+          // Only now: recording messages that were not saved would make us discard them next time.
+          for (const [contactId, added] of newlySeen) {
+            if (added.fingerprints.length > 0) await recordSeen(contactId, added);
           }
 
           // --- Send Acknowledgment ---
@@ -279,6 +338,7 @@ export const useMessagePolling = ({
       getContactKey,
       getGetRequestId, // Added dependency
       receiveMessages,
+      getMessages,
       toast,
       longPollTimeoutMs,
       activeItemId,

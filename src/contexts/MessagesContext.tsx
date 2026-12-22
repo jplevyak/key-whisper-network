@@ -18,6 +18,7 @@ import {
 } from "@/services/messageStorage";
 import { getLocalKey } from "@/services/localKey";
 import { nextRetryDelay } from "@/utils/retryDelay";
+import { fingerprint } from "@/services/replayProtection";
 import { putMessage } from "@/services/apiService"; // Import the new service
 import { useMessagePolling } from "@/hooks/useMessagePolling";
 import { useAuth } from "./AuthContext";
@@ -25,6 +26,10 @@ import { updateAppBadge, clearAppBadgeExplicitly } from "@/utils/appBadge";
 
 // Define the structure of the content being encrypted/decrypted
 export interface MessageContent {
+  // Added when sending; see replayProtection. Older versions neither send nor read these.
+  to?: string;
+  id?: string;
+
   message: string;
   group?: string; // Optional: name of the group if it's a group message
   groupId?: string; // Optional: id of the group if it's a group message
@@ -61,6 +66,7 @@ export interface Message {
   forwardedPath?: string[]; // Array of contact IDs representing the forwarding path
   hasAttachedKey?: boolean; // Metadata to track if message has an attached key
   hasFileKey?: boolean; // Whether it holds a file key. Undefined in messages from older versions
+  unverified?: boolean; // Lacks the marks this contact normally sends, so it may be a replay
   usesLocalKey?: boolean; // Encrypted with this device's own key (see getLocalKey)
 }
 
@@ -285,6 +291,7 @@ export const MessagesProvider = ({
   // And on isAuthenticated & isSecurityContextEstablished for its internal fetch operations.
   useMessagePolling({
     receiveMessages,
+    getMessages: useCallback(() => messagesRef.current, []),
     enabled: isLoaded,
     activeItemId: activeItem?.id,
   });
@@ -636,6 +643,15 @@ export const MessagesProvider = ({
     );
   };
 
+  // Sends one message to one contact. Can be repeated safely: the recipient recognizes the ID.
+  const sendToContact = async (contactId: string, message: Message, content: MessageContent) => {
+    const key = await getContactKey(contactId);
+    const to = await getPutRequestId(contactId);
+    if (!key || !to) throw new Error("No key for this contact.");
+    const marked: MessageContent = { ...content, to, id: await fingerprint(message.id) };
+    await putMessage(to, await encryptMessage(JSON.stringify(marked), key));
+  };
+
   // Doubles the wait after each round that leaves messages unsent, and resets once all are sent.
   const recordSendResult = (itemId: string, attempted: Message[]) => {
     const ids = new Set(attempted.map((m) => m.id));
@@ -718,8 +734,9 @@ export const MessagesProvider = ({
 
           for (const message of pendingMessagesInItem) {
             try {
-              const requestId = await getPutRequestId(contact.id);
-              await putMessage(requestId, message.content);
+              const content = await getDecryptedContent(message);
+              if (!content) throw new Error("Could not decrypt the pending message.");
+              await sendToContact(contact.id, message, content);
               console.log(
                 `sendPendingMessages: Successfully sent message ID: ${message.id} to contact: ${contact.name}`,
               );
@@ -795,12 +812,7 @@ export const MessagesProvider = ({
                 continue;
               }
               try {
-                const encryptedMessageForMember = await encryptMessage(
-                  JSON.stringify(decryptedMessage),
-                  memberKey,
-                );
-                const requestId = await getPutRequestId(memberContact.id);
-                await putMessage(requestId, encryptedMessageForMember);
+                await sendToContact(memberId, message, decryptedMessage);
                 deliveredTo.add(memberId);
                 updateMessageNow(group.id, message.id, (m) => ({
                   ...m,

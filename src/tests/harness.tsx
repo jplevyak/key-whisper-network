@@ -85,12 +85,15 @@ export const setupApp = async () => {
   await db.set("groups", "all", JSON.stringify([{ id: "g1", itemType: "group", name: "G", memberIds: ["c1"] }]));
 };
 
+/** Makes the server deliver this ciphertext as coming from c1. */
+export const deliverRaw = (message: string, timestamp: string) =>
+  server.queue.push({ message_id: server.requestId, message, timestamp });
+
+/** Encrypts and delivers content from c1, as an older version would unless it is marked. */
 export const deliver = async (content: object, timestamp = "2026-01-02T00:00:00Z") => {
-  server.queue.push({
-    message_id: server.requestId,
-    message: await encryptMessage(JSON.stringify(content), server.key),
-    timestamp,
-  });
+  const message = await encryptMessage(JSON.stringify(content), server.key);
+  deliverRaw(message, timestamp);
+  return message;
 };
 
 export const storedMessage = {
